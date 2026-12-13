@@ -795,6 +795,9 @@ export function openExportDialog(studio) {
   }
   const metadata = studio.getProjectState?.() || {},
     sourceClip = studio.getSourceClip?.(),
+    currentFrame =
+      allOf(studio)[studio.getCurrentIndex?.() ?? metadata.frameIndex ?? 0] ||
+      frames[0],
     w = Math.max(...frames.map((f) => f.width)),
     h = Math.max(...frames.map((f) => f.height));
   const content = `<div class="px-export-card"><div class="px-preview"></div><div><b data-export-name></b><p>${frames.length} ${frames.length === 1 ? "frame" : "frames"} · ${w} × ${h} px</p></div></div>
@@ -874,7 +877,11 @@ export function openExportDialog(studio) {
         " × " +
         (h + 2 * p) * rows * s +
         " px"
-      : "Frame dimensions · " + w * s + " × " + h * s + " px";
+      : "Frame dimensions · " +
+        (v.format === "frame" ? currentFrame.width : w) * s +
+        " × " +
+        (v.format === "frame" ? currentFrame.height : h) * s +
+        " px";
     if (v.format === "gif" && Number(v.fps) > 100)
       q("[data-output]").textContent +=
         " · GIF timing uses a maximum of 100 FPS.";
@@ -912,14 +919,7 @@ export function openExportDialog(studio) {
       studio.notify?.("Download ready");
       return;
     }
-    const target =
-      v.format === "frame"
-        ? [
-            allOf(studio)[
-              studio.getCurrentIndex?.() ?? metadata.frameIndex ?? 0
-            ] || frames[0],
-          ]
-        : frames;
+    const target = v.format === "frame" ? [currentFrame] : frames;
     const result = await exportFrames(target, {
       ...v,
       signal: ui.signal,

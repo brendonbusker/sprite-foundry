@@ -819,6 +819,18 @@ a svg {
 .timeline-actions {
   gap: 1px;
 }
+.timeline-actions #crop-frame {
+  gap: 5px;
+  font-size: 13px;
+}
+@media (max-width: 350px) {
+  .timeline .section-title > i {
+    display: none;
+  }
+  .timeline-actions .end-rule {
+    margin: 0 2px;
+  }
+}
 .frame-strip {
   display: flex;
   overflow-x: auto;

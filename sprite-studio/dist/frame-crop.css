@@ -1,0 +1,161 @@
+.px-dialog.fc-dialog {
+  width: min(590px, calc(100vw - 24px));
+}
+.fc-meta,
+.fc-tools p,
+.fc-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.81rem;
+}
+.fc-dialog .px-heading {
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+}
+.fc-stage {
+  display: grid;
+  place-items: center;
+  height: clamp(130px, 31dvh, 300px);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #f1f0f5;
+  overflow: hidden;
+}
+.fc-image {
+  position: relative;
+  outline: 1px solid #9a97a7;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.fc-image:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.fc-image canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+.fc-mask {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.fc-selection,
+.fc-mask span {
+  position: absolute;
+  left: var(--fc-x);
+  top: var(--fc-y);
+  width: var(--fc-w);
+  height: var(--fc-h);
+}
+.fc-mask span {
+  box-shadow: 0 0 0 200vmax #15112489;
+}
+.fc-selection {
+  border: 1px solid #fff;
+  outline: 1px solid var(--accent);
+  cursor: move;
+}
+.fc-full .fc-selection {
+  cursor: crosshair;
+}
+.fc-selection i {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  transform: translate(-50%, -50%);
+}
+.fc-selection i::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: white;
+  border: 1px solid var(--accent-deep);
+  box-shadow: 0 0 0 1px #fff8;
+  border-radius: 2px;
+}
+.fc-selection [data-handle="nw"],
+.fc-selection [data-handle="w"],
+.fc-selection [data-handle="sw"] {
+  left: 0;
+}
+.fc-selection [data-handle="n"],
+.fc-selection [data-handle="s"] {
+  left: 50%;
+}
+.fc-selection [data-handle="ne"],
+.fc-selection [data-handle="e"],
+.fc-selection [data-handle="se"] {
+  left: 100%;
+}
+.fc-selection [data-handle="nw"],
+.fc-selection [data-handle="n"],
+.fc-selection [data-handle="ne"] {
+  top: 0;
+}
+.fc-selection [data-handle="w"],
+.fc-selection [data-handle="e"] {
+  top: 50%;
+}
+.fc-selection [data-handle="sw"],
+.fc-selection [data-handle="s"],
+.fc-selection [data-handle="se"] {
+  top: 100%;
+}
+.fc-selection [data-handle="nw"],
+.fc-selection [data-handle="se"] {
+  cursor: nwse-resize;
+}
+.fc-selection [data-handle="ne"],
+.fc-selection [data-handle="sw"] {
+  cursor: nesw-resize;
+}
+.fc-selection [data-handle="n"],
+.fc-selection [data-handle="s"] {
+  cursor: ns-resize;
+}
+.fc-selection [data-handle="w"],
+.fc-selection [data-handle="e"] {
+  cursor: ew-resize;
+}
+.fc-tools,
+.fc-fields {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fc-tools {
+  justify-content: space-between;
+}
+.fc-dialog .px-body > .fc-tools,
+.fc-dialog .px-body > .fc-note {
+  margin-top: 6px;
+}
+.fc-dialog .fc-note {
+  line-height: 1.35;
+}
+@media (pointer: coarse) {
+  .fc-selection i {
+    width: 26px;
+    height: 26px;
+  }
+}
+@media (max-width: 460px) {
+  .fc-dialog .px-heading,
+  .fc-dialog .px-body,
+  .fc-dialog .px-foot {
+    padding: 12px 14px;
+  }
+  .fc-fields {
+    gap: 6px;
+  }
+  .fc-dialog .fc-fields input {
+    padding: 3px 5px;
+  }
+}

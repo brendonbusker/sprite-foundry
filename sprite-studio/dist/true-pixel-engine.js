@@ -45,6 +45,7 @@ export const pixelDefaults = {
   cap: 512,
   palette: "Auto extract",
   colors: 16,
+  gbaEntries: 16,
   shared: true,
   dither: "none",
   intensity: 65,
@@ -322,22 +323,69 @@ function adjustTone(im, s) {
   }
   return im;
 }
-function paletteFrom(images, n) {
-  const total = images.reduce((sum, im) => sum + im.width * im.height, 0),
-    sample = [];
-  const stride = Math.max(1, Math.ceil(total / 42000));
-  let tick = 0;
+const gbaChannel = Uint8Array.from({ length: 256 }, (_, value) =>
+  Math.round((Math.round((value * 31) / 255) * 255) / 31),
+);
+const colorKey = (r, g, b) => (r << 16) | (g << 8) | b;
+function paletteFrom(images, s) {
+  const gba = s.palette === "GBA";
+  // GBA sprite palettes reserve their first entry for transparency.
+  const limit = gba
+    ? Number(s.gbaEntries) === 256
+      ? 255
+      : 15
+    : clamp(Math.round(s.colors), 2, 256);
+  const exact = new Map();
+  let visible = 0;
+  for (const { data } of images) {
+    for (let i = 0; i < data.length; i += 4) {
+      if (!data[i + 3]) continue;
+      visible++;
+      if (exact.size > limit) continue;
+      const r = gba ? gbaChannel[data[i]] : data[i],
+        g = gba ? gbaChannel[data[i + 1]] : data[i + 1],
+        b = gba ? gbaChannel[data[i + 2]] : data[i + 2];
+      const key = colorKey(r, g, b);
+      if (!exact.has(key)) exact.set(key, [r, g, b]);
+    }
+  }
+  if (exact.size <= limit) return [...exact.values()];
+  const stride = Math.ceil(visible / 42000);
+  const sample = new Uint8Array(Math.ceil(visible / stride) * 4);
+  // A fixed offset may only see one color in stripes or dither patterns.
+  // Choose one visible pixel per block with a repeatable, varying offset.
+  let seed = 0x6d2b79f5;
+  function sampleIndex(start) {
+    if (stride === 1) return start;
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const length = Math.min(stride, visible - start);
+    return start + Math.floor((seed / 0x100000000) * length);
+  }
+  let visibleIndex = 0,
+    written = 0,
+    next = sampleIndex(0);
   for (const im of images) {
     const d = im.data;
     for (let i = 0; i < d.length; i += 4) {
-      if (d[i + 3] === 0) continue;
-      if (tick++ % stride === 0) sample.push(d[i], d[i + 1], d[i + 2], 255);
+      if (!d[i + 3]) continue;
+      if (visibleIndex++ !== next) continue;
+      sample[written++] = d[i];
+      sample[written++] = d[i + 1];
+      sample[written++] = d[i + 2];
+      sample[written++] = 255;
+      if (written < sample.length) next = sampleIndex((written / 4) * stride);
     }
   }
-  if (!sample.length) return [[0, 0, 0]];
-  return quantize(Uint8Array.from(sample), Math.max(2, Math.min(256, n)), {
+  const reduced = quantize(sample, limit, {
     format: "rgb565",
   }).map((c) => c.slice(0, 3));
+  if (!gba) return reduced;
+  exact.clear();
+  for (const c of reduced) {
+    const rgb = c.map((byte) => gbaChannel[byte]);
+    exact.set(colorKey(...rgb), rgb);
+  }
+  return [...exact.values()];
 }
 const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 const linearSRGB = Float64Array.from({ length: 256 }, (_, byte) => {
@@ -426,11 +474,9 @@ function remap(im, palette, s) {
     d[i] = palette[index][0];
     d[i + 1] = palette[index][1];
     d[i + 2] = palette[index][2];
-    if (s.hardAlpha) d[i + 3] = d[i + 3] >= s.alphaCutoff ? 255 : 0;
   }
-  return palette;
 }
-function stabilize(images, s) {
+function stabilize(images, s, palettes, shared) {
   if (!s.temporal || images.length < 3 || Number(s.stability) <= 0) return;
   // Replace an isolated one-frame color excursion when its temporal neighbors
   // agree. Never propagate a foreground pixel onto transparent background.
@@ -438,6 +484,9 @@ function stabilize(images, s) {
     threshold = 3.1 * Number(s.stability);
   for (let n = 0; n < images.length; n++) {
     if (!s.loop && (n === 0 || n === images.length - 1)) continue;
+    const allowed = shared
+      ? null
+      : new Set(palettes[n].map((rgb) => colorKey(...rgb)));
     const prev = copy[(n + copy.length - 1) % copy.length],
       next = copy[(n + 1) % copy.length],
       out = images[n].data;
@@ -447,6 +496,8 @@ function stabilize(images, s) {
         prev[i] === next[i] &&
         prev[i + 1] === next[i + 1] &&
         prev[i + 2] === next[i + 2] &&
+        (!allowed ||
+          allowed.has(colorKey(prev[i], prev[i + 1], prev[i + 2]))) &&
         Math.abs(out[i] - prev[i]) +
           Math.abs(out[i + 1] - prev[i + 1]) +
           Math.abs(out[i + 2] - prev[i + 2]) <
@@ -488,18 +539,31 @@ export async function convertPixels(frames, settings = {}, options = {}) {
     if (!s.prekey && s.background !== "neural")
       out = await cutout(out, s, options.signal);
     // Adjust the input before choosing swatches so named presets stay on-palette.
-    images.push(adjustTone(enhance(pixels(out), s), s));
+    const im = adjustTone(enhance(pixels(out), s), s);
+    // Pixels omitted from the exported sprite must not consume a palette slot
+    // or carry a diffusion error into visible artwork.
+    if (s.hardAlpha)
+      for (let a = 3; a < im.data.length; a += 4)
+        im.data[a] = im.data[a] && im.data[a] >= s.alphaCutoff ? 255 : 0;
+    images.push(im);
     canvases.push(out);
   }
-  const fixed =
-    presets[s.palette] || (s.shared ? paletteFrom(images, s.colors) : null);
-  let palette = [];
+  // Changing dither intensity does not change the palette extracted from the
+  // full sequence. Its selected-frame preview can reuse those exact swatches.
+  const previewPalette =
+    frames.length === 1 ? options.ditherPreviewPalette : null;
+  const shared =
+    previewPalette ||
+    presets[s.palette] ||
+    (s.shared ? paletteFrom(images, s) : null);
+  const palettes = [];
   for (let i = 0; i < images.length; i++) {
     await report("Coloring", i + 1);
-    const p = remap(images[i], fixed || paletteFrom([images[i]], s.colors), s);
-    if (!i) palette = p;
+    const palette = shared || paletteFrom([images[i]], s);
+    palettes.push(palette);
+    remap(images[i], palette, s);
   }
-  stabilize(images, s);
+  stabilize(images, s, palettes, shared);
   options.signal?.throwIfAborted();
   return {
     frames: canvases.map((c, i) => {
@@ -510,6 +574,7 @@ export async function convertPixels(frames, settings = {}, options = {}) {
       return crop(c, bounds);
     }),
     geometry,
-    palette,
+    palette: palettes[0],
+    palettes,
   };
 }

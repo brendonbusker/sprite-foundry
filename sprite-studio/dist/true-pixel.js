@@ -2,6 +2,7 @@ import { icon } from "./icons.js";
 import { newCanvas, exportFrames, downloadBlob, safeName } from "./pipeline.js";
 import { openImportDialog, openExportDialog } from "./processing-ui.js";
 import { presets, pixelDefaults, convertPixels } from "./true-pixel-engine.js";
+import { cropFrame, openFrameCrop } from "./frame-crop.js";
 
 const escape = (s) =>
   String(s).replace(
@@ -168,17 +169,26 @@ function settingsPanel() {
     ) +
     disclosure(
       "Color & dithering",
-      sel("palette", "Palette", ["Auto extract", ...Object.keys(presets)]) +
+      sel("palette", "Palette", [
+        "Auto extract",
+        ["GBA", "Game Boy Advance (GBA)"],
+        ...Object.keys(presets),
+      ]) +
+        sel("gbaEntries", "GBA palette entries", [
+          [16, "16 · 15 colors + transparency"],
+          [256, "256 · 255 colors + transparency"],
+        ]) +
         num("colors", "Maximum auto colors", 2, 256) +
         presetButtons("colors", "Maximum auto color presets", colorPresets) +
         box("shared", "Use one palette across all frames") +
+        '<div class="tp-dither-home"><div class="tp-dither-controls">' +
         sel("dither", "Dithering", [
           ["none", "None"],
           ["ordered", "Ordered (Bayer)"],
           ["floyd", "Floyd–Steinberg"],
         ]) +
         range("intensity", "Dither intensity", 0, 100) +
-        '<div class="tp-swatches" data-swatches aria-label="Result palette"></div>',
+        '</div></div><div class="tp-swatches" data-swatches aria-label="Result palette"></div>',
       true,
     ) +
     disclosure(
@@ -247,6 +257,8 @@ export function mountTruePixel(root, studio, initialClip = null) {
     '</aside><div class="tp-main"><section class="tp-card"><div class="tp-cardhead"><h2>' +
     icon("viewport", 17) +
     'Conversion preview</h2><div class="tp-row">' +
+    btn("crop", "Crop source", "crop") +
+    btn("undoCrop", "Undo crop", "undo") +
     btn("profiles", "Profiles", "settings") +
     btn("studio", "Use editor frames", "layers") +
     '</div></div><div class="tp-split" tabindex="0" role="group" aria-label="Original and pixel previews. Drag or use arrow keys to pan both. Press Home to recenter." aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home">' +
@@ -264,7 +276,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           '"></span></div></div>',
       )
       .join("") +
-    '</div><div class="tp-mobile-resolution"></div><div class="tp-playbar"><div class="tp-row">' +
+    '</div><div class="tp-live-controls"></div><div class="tp-playbar"><div class="tp-row">' +
     btn("play", "Play", "play") +
     btn("prev", "", "prev") +
     btn("next", "", "next") +
@@ -300,19 +312,24 @@ export function mountTruePixel(root, studio, initialClip = null) {
   button("prev").setAttribute("aria-label", "Previous frame");
   button("next").setAttribute("aria-label", "Next frame");
   button("recenter").title = "Center both previews at the current zoom";
-  // On a phone, keep the slider and its live preview within thumb reach.
+  // On a phone, keep live controls within sight of the preview.
   const scrubbers = q(".tp-scrubbers");
+  const ditherControls = q(".tp-dither-controls");
   const narrow = window.matchMedia("(max-width: 740px)");
   const placeSliders = () => {
-    const host = q(
-      narrow.matches ? ".tp-mobile-resolution" : ".tp-resolution-home",
-    );
-    host.append(scrubbers);
+    if (narrow.matches)
+      q(".tp-live-controls").append(scrubbers, ditherControls);
+    else {
+      q(".tp-resolution-home").append(scrubbers);
+      q(".tp-dither-home").append(ditherControls);
+    }
   };
   placeSliders();
   narrow.addEventListener("change", placeSliders);
   let settings = { ...pixelDefaults },
     frames = [],
+    originals = [],
+    cropDialog = null,
     name = "Sprite",
     sourceClip = null,
     index = 0,
@@ -320,14 +337,16 @@ export function mountTruePixel(root, studio, initialClip = null) {
     excluded = new Set(),
     marker = null,
     output = new Map(),
-    resultPalette = [],
+    shownPalette = null,
     sourceAspect = 1;
+  const cropHistory = [];
   let busy = null,
     ver = 0,
     outputVersion = -1,
+    outputPaletteCurrent = false,
     debounce = 0,
     autoDue = false,
-    resolutionPointer = null,
+    scrubPointer = null,
     liveMode = false,
     liveFrame = null,
     liveJob = null,
@@ -347,7 +366,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
   const thumbnails = q(".tp-strip"),
     stageSource = q('[data-cell="source"] canvas'),
     stageResult = q('[data-cell="output"] canvas');
-  const geometryByResult = new WeakMap();
+  const resultDetails = new WeakMap();
   const included = () =>
     frames.map((_, i) => i).filter((i) => !excluded.has(i));
   const status = (msg) => {
@@ -434,7 +453,20 @@ export function mountTruePixel(root, studio, initialClip = null) {
     for (const k of ["width", "height"])
       q('[data-setting="' + k + '"]').value = settings[k];
     resolutionFields();
-    if (changed) dirty(true);
+    if (changed) dirty({ preview: true });
+  }
+  function applyLiveRange(input) {
+    if (input.dataset.resolution) {
+      applyResolutionInput(input.dataset.resolution, input.value);
+      return true;
+    }
+    if (input.dataset.setting !== "intensity") return false;
+    if (!input.disabled && settings.intensity !== input.valueAsNumber) {
+      settings.intensity = input.valueAsNumber;
+      q('[data-read="intensity"]').value = settings.intensity + "%";
+      dirty({ preview: true, preservePalette: true });
+    }
+    return true;
   }
   function scaledDimensions() {
     const readout = q("[data-scaled-size]");
@@ -476,11 +508,16 @@ export function mountTruePixel(root, studio, initialClip = null) {
           ? "%"
           : "");
     });
+    const automatic = settings.palette === "Auto extract";
+    const gba = settings.palette === "GBA";
+    q('[data-setting="gbaEntries"]').closest("label").hidden = !gba;
+    q('[data-setting="colors"]').closest("label").hidden = !automatic;
     for (const [k, disabled] of Object.entries({
       alphaCutoff: !settings.hardAlpha,
       intensity: settings.dither === "none",
-      colors: settings.palette !== "Auto extract",
-      shared: settings.palette !== "Auto extract",
+      gbaEntries: !gba,
+      colors: !automatic,
+      shared: !automatic && !gba,
       edgeStrength: !settings.edge,
       outlineColor: !settings.outline,
       outlineOpacity: !settings.outline,
@@ -512,6 +549,8 @@ export function mountTruePixel(root, studio, initialClip = null) {
     button("convert").disabled = !any || !!busy;
     button("exclude").disabled = !marked.size;
     button("restore").disabled = !excluded.size;
+    button("crop").disabled = !has;
+    button("undoCrop").hidden = !cropHistory.length;
     for (const a of ["showcase", "editor", "analyzer", "export"])
       button(a).disabled = !any || !!busy;
     for (const a of ["prev", "next", "play"]) button(a).disabled = !has || !any;
@@ -520,9 +559,15 @@ export function mountTruePixel(root, studio, initialClip = null) {
   }
   function resetOutput() {
     output.clear();
-    resultPalette = [];
-    q("[data-swatches]").replaceChildren();
     outputVersion = -1;
+  }
+  function rememberFrames(result) {
+    result.frames.forEach((canvas, i) => {
+      resultDetails.set(canvas, {
+        geometry: result.geometry[i],
+        palette: result.palettes?.[i] ?? result.palette,
+      });
+    });
   }
   function cancelLiveWork() {
     cancelAnimationFrame(liveTick);
@@ -542,12 +587,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
   function scheduleAuto(delay = 280) {
     clearTimeout(debounce);
     autoDue = false;
-    if (
-      settings.auto &&
-      active &&
-      frames.length &&
-      resolutionPointer === null
-    ) {
+    if (settings.auto && active && frames.length && scrubPointer === null) {
       debounce = setTimeout(() => {
         autoDue = true;
         maybeConvert();
@@ -577,10 +617,13 @@ export function mountTruePixel(root, studio, initialClip = null) {
         const result = await convertPixels([frames[selected]], settings, {
           signal: controller.signal,
           preparedSourceCache,
+          ditherPreviewPalette: outputPaletteCurrent
+            ? resultDetails.get(output.get(selected))?.palette
+            : undefined,
         });
         if (controller.signal.aborted || !active || selected !== index) return;
         const canvas = result.frames[0];
-        geometryByResult.set(canvas, result.geometry[0]);
+        rememberFrames(result);
         liveFrame = { index: selected, revision, canvas };
         paintResult();
       } catch (e) {
@@ -596,11 +639,15 @@ export function mountTruePixel(root, studio, initialClip = null) {
       }
     });
   }
-  function dirty(keepPreview = false) {
+  function dirty({ preview = false, preservePalette = false } = {}) {
+    if (!preservePalette) {
+      if (outputPaletteCurrent) cancelLiveWork();
+      outputPaletteCurrent = false;
+    }
     busy?.abort();
     ver++;
     stop();
-    liveMode = keepPreview && !!frames.length;
+    liveMode = preview && !!frames.length;
     if (liveMode) {
       outputVersion = -1;
       if (!liveFrame && output.has(index))
@@ -657,29 +704,23 @@ export function mountTruePixel(root, studio, initialClip = null) {
           },
         );
         if (controller.signal.aborted || ver !== revision) return false;
-        result.frames.forEach((canvas, i) =>
-          geometryByResult.set(canvas, result.geometry[i]),
-        );
+        rememberFrames(result);
         output = new Map(chosen.map((i, j) => [i, result.frames[j]]));
         liveFrame = null;
-        resultPalette = result.palette;
         outputVersion = revision;
-        q("[data-swatches]").replaceChildren(
-          ...resultPalette.map((v) => {
-            const sw = document.createElement("span"),
-              hex = colorString(v);
-            sw.style.background = hex;
-            sw.title = hex;
-            return sw;
-          }),
-        );
+        outputPaletteCurrent = true;
+        const perFrame =
+          chosen.length > 1 &&
+          !settings.shared &&
+          (settings.palette === "GBA" || settings.palette === "Auto extract");
         status(
           chosen.length +
             " converted " +
             (chosen.length === 1 ? "frame" : "frames") +
             " · " +
-            resultPalette.length +
-            " palette colors",
+            (perFrame
+              ? "per-frame palettes"
+              : result.palette.length + " palette colors"),
         );
         paintPreview();
         return true;
@@ -737,7 +778,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     if (!width || !height) return;
     const referenceScale = Math.min(width / src.width, height / src.height);
     const result = displayedResult(),
-      geometry = result && geometryByResult.get(result);
+      geometry = resultDetails.get(result)?.geometry;
     const w = src.width * referenceScale,
       h = src.height * referenceScale;
     placeCanvas(stageSource, -w / 2, -h / 2, w, h);
@@ -777,7 +818,21 @@ export function mountTruePixel(root, studio, initialClip = null) {
     view();
   }
   function paintResult() {
-    draw(stageResult, displayedResult(), "output");
+    const canvas = displayedResult();
+    draw(stageResult, canvas, "output");
+    const palette = resultDetails.get(canvas)?.palette || null;
+    if (palette !== shownPalette) {
+      const swatches = q("[data-swatches]");
+      swatches.replaceChildren(
+        ...(palette || []).map((rgb) => {
+          const swatch = document.createElement("span");
+          swatch.title = colorString(rgb);
+          swatch.style.backgroundColor = swatch.title;
+          return swatch;
+        }),
+      );
+      shownPalette = palette;
+    }
     layoutComparison();
     q('[data-cell="output"] .tp-overlay').textContent =
       liveFrame?.index === index
@@ -835,11 +890,84 @@ export function mountTruePixel(root, studio, initialClip = null) {
     queueLive();
     maybeConvert();
   }
+  function clipAspect(list) {
+    // The fixed output canvas encloses the whole clip, independent of its active frame.
+    const width = Math.max(...list.map((f) => f.width));
+    const height = Math.max(...list.map((f) => f.height));
+    return width / height;
+  }
+  function replaceCroppedFrames(next, aspect) {
+    cancelLiveWork();
+    liveFrame = null;
+    preparedSourceCache = {};
+    resetOutput();
+    frames = next;
+    sourceAspect = aspect;
+    if (settings.lock)
+      setResolution("target", Math.max(settings.width, settings.height));
+    fields();
+    drawStrip();
+    dirty({ preview: true });
+  }
+  function openCrop() {
+    if (!frames.length || cropDialog?.open) return;
+    stop();
+    const editing = frames;
+    const dialog = openFrameCrop({
+      frames: editing,
+      index,
+      onApply({ frames: next, rects, scope, keepSize }) {
+        if (!active || frames !== editing)
+          throw Error("The source changed. Open Crop source again.");
+        if (next.every((f, i) => f === frames[i])) return;
+        const resizeClip =
+          !keepSize && (scope === "all" || frames.length === 1);
+        const aspect = resizeClip ? clipAspect(next) : sourceAspect;
+        cropHistory.push({ rects, keepSize, previousAspect: sourceAspect });
+        replaceCroppedFrames(next, aspect);
+        studio.notify?.(
+          scope === "all"
+            ? "Cropped the clip."
+            : "Cropped frame " + (index + 1) + ".",
+        );
+      },
+    });
+    cropDialog = dialog;
+    dialog.addEventListener(
+      "close",
+      () => {
+        if (cropDialog === dialog) cropDialog = null;
+      },
+      { once: true },
+    );
+  }
+  function undoCrop() {
+    const edit = cropHistory.at(-1);
+    if (!edit) return;
+    // History retains numeric rectangles. Rebuild only the affected sources, so
+    // a long editing session does not keep a full clip of bitmaps for each crop.
+    const next = frames.map((f, i) => {
+      if (!edit.rects[i]) return f;
+      let restored = originals[i];
+      for (let step = 0; step < cropHistory.length - 1; step++) {
+        const earlier = cropHistory[step];
+        if (earlier.rects[i])
+          restored = cropFrame(restored, earlier.rects[i], earlier.keepSize);
+      }
+      return restored;
+    });
+    cropHistory.pop();
+    replaceCroppedFrames(next, edit.previousAspect);
+    studio.notify?.("Crop undone.");
+  }
   function source(fs, title, fps, loop = true, clip = null) {
     if (!fs?.length) return;
+    if (cropDialog?.open) cropDialog.close();
+    cropHistory.length = 0;
     busy?.abort();
     stop();
-    frames = [...fs];
+    originals = [...fs];
+    frames = originals;
     preparedSourceCache = {};
     name = title || "Sprite";
     sourceClip = clip;
@@ -848,7 +976,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     marked.clear();
     excluded.clear();
     marker = null;
-    sourceAspect = frames[0].width / frames[0].height;
+    sourceAspect = clipAspect(frames);
     if (settings.lock) {
       setResolution("target", Math.max(settings.width, settings.height));
     }
@@ -980,6 +1108,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     find("[data-do=load]").onclick = () => {
       if (!profiles[saved.value]) return;
       settings = { ...pixelDefaults, ...profiles[saved.value] };
+      settings.gbaEntries = Number(settings.gbaEntries) === 256 ? 256 : 16;
       if (settings.lock)
         setResolution("target", Math.max(settings.width, settings.height));
       fields();
@@ -1241,7 +1370,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
       if (key.startsWith("preset-")) {
         if (setResolution("target", +key.slice(7))) {
           fields();
-          dirty(true);
+          dirty({ preview: true });
         }
         return;
       }
@@ -1250,11 +1379,17 @@ export function mountTruePixel(root, studio, initialClip = null) {
         if (settings.palette === "Auto extract" && settings.colors !== count) {
           settings.colors = count;
           fields();
-          dirty(true);
+          dirty({ preview: true });
         }
         return;
       }
       switch (key) {
+        case "crop":
+          openCrop();
+          break;
+        case "undoCrop":
+          undoCrop();
+          break;
         case "import":
           openImportDialog(localImport);
           break;
@@ -1356,10 +1491,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
   root.addEventListener("change", (e) => {
     const f = e.target,
       key = f.dataset.setting;
-    if (f.dataset.resolution) {
-      applyResolutionInput(f.dataset.resolution, f.value);
-      return;
-    }
+    if (applyLiveRange(f)) return;
     if (key) {
       let value =
         f.type === "checkbox"
@@ -1383,11 +1515,22 @@ export function mountTruePixel(root, studio, initialClip = null) {
           value &&
           setResolution("target", Math.max(settings.width, settings.height));
         fields();
-        if (changed) dirty(true);
+        if (changed) dirty({ preview: true });
         return;
       }
       fields();
       if (key === "fps" || key === "scale") return;
+      if (key === "dither") {
+        dirty({ preview: true, preservePalette: true });
+        return;
+      }
+      if (["palette", "gbaEntries", "shared"].includes(key)) {
+        cancelLiveWork();
+        liveFrame = null;
+        dirty({ preview: true });
+        paintResult();
+        return;
+      }
       if (key === "auto") {
         if (!settings.auto && busy?.automatic) {
           busy.abort();
@@ -1417,26 +1560,23 @@ export function mountTruePixel(root, studio, initialClip = null) {
     if (
       e.isPrimary &&
       e.button === 0 &&
-      e.target.matches("[data-resolution]")
+      e.target.matches('[data-resolution], [data-setting="intensity"]:enabled')
     ) {
-      resolutionPointer = e.pointerId;
+      scrubPointer = e.pointerId;
       clearTimeout(debounce);
       autoDue = false;
     }
   });
-  function finishResolutionDrag(e) {
-    if (e.pointerId !== resolutionPointer) return;
-    resolutionPointer = null;
+  function finishScrub(e) {
+    if (e.pointerId !== scrubPointer) return;
+    scrubPointer = null;
     if (!ready()) scheduleAuto(0);
   }
-  window.addEventListener("pointerup", finishResolutionDrag);
-  window.addEventListener("pointercancel", finishResolutionDrag);
+  window.addEventListener("pointerup", finishScrub);
+  window.addEventListener("pointercancel", finishScrub);
   root.addEventListener("input", (e) => {
     const f = e.target;
-    if (f.dataset.resolution) {
-      applyResolutionInput(f.dataset.resolution, f.value);
-      return;
-    }
+    if (applyLiveRange(f)) return;
     if (
       f.matches('[data-setting="width"],[data-setting="height"]') &&
       f.value !== "" &&
@@ -1571,11 +1711,12 @@ export function mountTruePixel(root, studio, initialClip = null) {
     importClip,
     onHide() {
       active = false;
+      if (cropDialog?.open) cropDialog.close();
       endPan();
       stop();
       clearTimeout(debounce);
       autoDue = false;
-      resolutionPointer = null;
+      scrubPointer = null;
       cancelLiveWork();
       busy?.abort();
     },

@@ -258,6 +258,7 @@ function updateInputs() {
   $("clip-name").textContent = labelName(state.name);
   $("undo").disabled = !undoStack.length;
   $("redo").disabled = !redoStack.length;
+  $("crop-frame").disabled = !state.frames.length;
   const n = activeIndices().length;
   $("frame-badge").textContent = n + " " + (n === 1 ? "frame" : "frames");
   $("export").disabled = !n;
@@ -362,10 +363,10 @@ function makeSheet() {
   list.forEach((f, i) =>
     g.drawImage(
       f,
-      (i % columns) * cw + (cw - f.width * scale) / 2,
-      Math.floor(i / columns) * ch + (ch - f.height * scale) / 2,
-      f.width * scale,
-      f.height * scale,
+      (i % columns) * cw + Math.floor((w - f.width) / 2) * (cw / w),
+      Math.floor(i / columns) * ch + Math.floor((h - f.height) / 2) * (ch / h),
+      f.width * (cw / w),
+      f.height * (ch / h),
     ),
   );
   sheetCache = { image: s, w: columns * w, h: rows * h };
@@ -732,6 +733,38 @@ function attachSheet() {
     d.close();
   });
 }
+async function cropFrames() {
+  stop();
+  const input = state.frames,
+    index = state.frameIndex,
+    version = revision;
+  if (!input.length) return;
+  const isCurrent = () =>
+    currentTool === "auto" && input === state.frames && version === revision;
+  const { openFrameCrop } = await import("./frame-crop.js");
+  if (!isCurrent() || document.querySelector("dialog[data-auto-crop][open]"))
+    return;
+  const cropDialog = openFrameCrop({
+    frames: input,
+    index,
+    onApply: ({ frames }) => {
+      if (
+        !cropDialog.open ||
+        !isCurrent() ||
+        frames.every((frame, i) => frame === input[i])
+      )
+        return;
+      stopAndEdit();
+      // Use the visible frame pixels, including prior motion and positioning.
+      state.frames = frames;
+      state.outW = frames[0].width;
+      state.outH = frames[0].height;
+      state.size = "native";
+      commitFrames();
+    },
+  });
+  cropDialog.dataset.autoCrop = "";
+}
 function frameActions(anchor) {
   popup(anchor, [
     [
@@ -745,6 +778,7 @@ function frameActions(anchor) {
         );
       },
     ],
+    ["crop", "Crop frames…", cropFrames],
     [
       "adjust",
       "Position frame",
@@ -865,6 +899,8 @@ const fromHash = () =>
   "auto";
 async function switchTool(tool, transfer = false) {
   currentTool = tool;
+  if (tool !== "auto")
+    document.querySelector("dialog[data-auto-crop][open]")?.close();
   closePopup();
   stop();
   for (const [key, route] of Object.entries(routes)) {
@@ -950,6 +986,7 @@ bind("next", () => {
 });
 bind("undo", () => travel(false));
 bind("redo", () => travel(true));
+bind("crop-frame", cropFrames);
 bind("frame-more", () => frameActions($("frame-more")));
 bind("setup-more", () =>
   popup($("setup-more"), [

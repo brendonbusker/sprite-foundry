@@ -245,7 +245,11 @@ function packedImages(frames, desiredCols = 0) {
   const c = canvas(w * cols, h * rows),
     x = ctx(c);
   frames.forEach((f, i) =>
-    x.drawImage(f, (i % cols) * w, Math.floor(i / cols) * h),
+    x.drawImage(
+      f,
+      (i % cols) * w + Math.floor((w - f.width) / 2),
+      Math.floor(i / cols) * h + Math.floor((h - f.height) / 2),
+    ),
   );
   return { image: c, cols, rows, w, h };
 }

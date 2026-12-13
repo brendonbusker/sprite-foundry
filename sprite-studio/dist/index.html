@@ -15,6 +15,7 @@
     <link rel="stylesheet" href="./analyzer.css" />
     <link rel="stylesheet" href="./generation.css" />
     <link rel="stylesheet" href="./true-pixel.css" />
+    <link rel="stylesheet" href="./frame-crop.css" />
   </head>
   <body>
     <header class="appbar">
@@ -308,6 +309,13 @@
                 <span id="frame-badge" class="count-badge">8 frames</span>
               </div>
               <div class="timeline-actions">
+                <button
+                  id="crop-frame"
+                  class="plain"
+                  title="Crop the current frame or the whole clip"
+                  aria-haspopup="dialog"
+                  disabled
+                ><i data-icon="crop" data-size="15"></i>Crop</button>
                 <button
                   id="undo"
                   class="icon-button small"
