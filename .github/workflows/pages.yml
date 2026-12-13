@@ -71,7 +71,7 @@ jobs:
           '
       - name: Test the packaged studio through PNG export
         working-directory: sprite-studio/tests
-        run: STUDIO_RELEASE="$GITHUB_SHA" node --test workflow.test.js
+        run: STUDIO_RELEASE="$GITHUB_SHA" npm run test:release
       - name: Record the packaged file contents
         id: hashes
         run: |
@@ -114,4 +114,4 @@ jobs:
         env:
           STUDIO_URL: ${{ steps.deployment.outputs.page_url }}
           STUDIO_RELEASE: ${{ github.sha }}
-        run: node --test workflow.test.js
+        run: npm run test:release
