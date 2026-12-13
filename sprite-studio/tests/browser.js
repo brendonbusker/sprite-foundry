@@ -22,6 +22,16 @@ export async function withStudio(run) {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(studioURL);
+    if (process.env.STUDIO_RELEASE) {
+      const version = await page
+        .locator('script[type="module"][src^="./app.js"]')
+        .evaluate((script) => new URL(script.src).searchParams.get("v"));
+      assert.equal(
+        version,
+        process.env.STUDIO_RELEASE.slice(0, 8),
+        "Browser loaded a different release",
+      );
+    }
     await page.locator(".frame-tile").first().waitFor();
     await run(page);
     assert.deepEqual(errors, []);

@@ -19,12 +19,29 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-latest
+    env:
+      STUDIO_URL: http://127.0.0.1:4173/sprite-foundry/
     outputs:
       hashes: ${{ steps.hashes.outputs.manifest }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Install browser tests
+        working-directory: sprite-studio/tests
+        run: |
+          npm ci
+          ./node_modules/.bin/playwright install --with-deps --only-shell chromium
+      - name: Serve the release candidate at the Pages project path
+        run: |
+          preview="$RUNNER_TEMP/pages-preview"
+          mkdir -p "$preview"
+          ln -s "$GITHUB_WORKSPACE/sprite-studio/dist" "$preview/sprite-foundry"
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory "$preview" > "$RUNNER_TEMP/pages-preview.log" 2>&1 &
+          curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 "$STUDIO_URL" -o /dev/null
+      - name: Run the studio regression suite
+        working-directory: sprite-studio/tests
+        run: node --test --test-concurrency=2
       - name: Version studio assets for cache busting
         run: |
           node -e '
@@ -52,6 +69,9 @@ jobs:
             }
             console.log("Stamped dist assets with ?v=" + ver);
           '
+      - name: Test the packaged studio through PNG export
+        working-directory: sprite-studio/tests
+        run: STUDIO_RELEASE="$GITHUB_SHA" node --test workflow.test.js
       - name: Record the packaged file contents
         id: hashes
         run: |
@@ -76,6 +96,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Install browser tests
+        working-directory: sprite-studio/tests
+        run: |
+          npm ci
+          ./node_modules/.bin/playwright install --with-deps --only-shell chromium
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
@@ -84,3 +109,9 @@ jobs:
           PAGES_HASHES: ${{ needs.package.outputs.hashes }}
           PAGES_URL: ${{ steps.deployment.outputs.page_url }}
         run: node .github/scripts/check-pages.mjs "$PAGES_URL"
+      - name: Test the published studio through PNG export
+        working-directory: sprite-studio/tests
+        env:
+          STUDIO_URL: ${{ steps.deployment.outputs.page_url }}
+          STUDIO_RELEASE: ${{ github.sha }}
+        run: node --test workflow.test.js

@@ -11,3 +11,7 @@ Run `node sprite-studio/serve.mjs` from the repository root, then open [the loca
 ## Deploy to GitHub Pages
 
 Select **GitHub Actions** in the repository’s **Settings → Pages**. The [Pages workflow](.github/workflows/pages.yml) publishes `sprite-studio/dist` when changes to the app or workflow reach `main`. To redeploy an existing commit, choose **Run workflow** in the Actions tab.
+
+Each deployment runs the browser regression suite and tests the packaged site at the `/sprite-foundry/` path before publishing. After publication, the workflow compares the live files with the uploaded build and opens the expected release in a fresh Chromium session. It imports and crops frames, transfers them through Sprite Analyzer and True Pixel, and compares the downloaded PNG with the preview.
+
+Wait for the live browser check to pass before announcing a release. If a live check fails, investigate the failing file or interaction, restore a working release, and repeat the checks on the public site.
