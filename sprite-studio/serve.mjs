@@ -52,6 +52,7 @@ const server = http.createServer(async (req, res) => {
       "content-type":
         types[path.extname(local).toLowerCase()] || "application/octet-stream",
       "content-length": info.size,
+      "cache-control": "no-cache",
       "x-content-type-options": "nosniff",
     });
     if (req.method === "HEAD") return res.end();

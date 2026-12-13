@@ -22,6 +22,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Version studio assets for cache busting
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const ver = (process.env.GITHUB_SHA || Date.now().toString(36)).slice(0, 8);
+            const root = "sprite-studio/dist";
+            const htmlPath = path.join(root, "index.html");
+            const html = fs.readFileSync(htmlPath, "utf8").replace(
+              /((?:href|src)="\.\/[^"?]+\.(?:css|js))"/g,
+              "$1?v=" + ver + "\""
+            );
+            fs.writeFileSync(htmlPath, html);
+            for (const dir of [root, path.join(root, "shared")]) {
+              if (!fs.existsSync(dir)) continue;
+              for (const entry of fs.readdirSync(dir)) {
+                if (!entry.endsWith(".js")) continue;
+                const file = path.join(dir, entry);
+                const src = fs.readFileSync(file, "utf8").replace(
+                  /(\b(?:from|import)\s*\(?\s*["'\'']\.\.?\/(?!vendor\/)[^"'\''?]+\.js)(["'\''])/g,
+                  "$1?v=" + ver + "$2"
+                );
+                fs.writeFileSync(file, src);
+              }
+            }
+            console.log("Stamped dist assets with ?v=" + ver);
+          '
       - name: Upload the static site
         uses: actions/upload-pages-artifact@v5
         with:
