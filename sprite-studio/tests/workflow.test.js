@@ -17,6 +17,44 @@ test("the studio opens with its layout, icons and a painted sprite preview", () 
     }));
   }));
 
+test("True Pixel honors the selected backdrop on both previews in dark mode", () =>
+  withStudio(async (page) => {
+    await page.locator("#pixel-link").click();
+    const root = page.locator("#true-pixel-page");
+    const backdrop = root.locator("[data-background]");
+    await backdrop.waitFor();
+    const backgrounds = () => root.locator(".tp-stage").evaluateAll((stages) =>
+      stages.map((stage) => {
+        const style = getComputedStyle(stage);
+        return [style.backgroundColor, style.backgroundImage];
+      }),
+    );
+    const choices = await backdrop.locator("option").evaluateAll((rows) => rows.map((o) => o.value));
+    const light = new Map();
+    for (const choice of choices) {
+      await backdrop.selectOption(choice);
+      if (choice === "Custom") await root.locator("[data-custom-background]").fill("#ef9444");
+      const [source, result] = await backgrounds();
+      assert.deepEqual(result, source, choice);
+      light.set(choice, source);
+    }
+    assert.deepEqual(light.get("White"), ["rgb(255, 255, 255)", "none"]);
+    assert.deepEqual(light.get("Custom"), ["rgb(239, 148, 68)", "none"]);
+    await page.locator("#theme-toggle").click();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+    for (const choice of choices) {
+      await backdrop.selectOption(choice);
+      const [source, result] = await backgrounds();
+      assert.deepEqual(result, source, choice);
+      if (choice === "Checker") {
+        assert.match(source[1], /repeating-conic-gradient/);
+        assert.notDeepEqual(source, light.get(choice));
+      } else {
+        assert.deepEqual(source, light.get(choice), choice);
+      }
+    }
+  }));
+
 test("a cropped sequence keeps its pixels through Analyzer, True Pixel and PNG export", () =>
   withStudio(async (page) => {
     const encoded = await page.evaluate(() =>

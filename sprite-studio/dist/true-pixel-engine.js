@@ -62,6 +62,7 @@ export const pixelDefaults = {
   brightness: 0,
   hardAlpha: true,
   alphaCutoff: 128,
+  gapFillMaxArea: 0,
   background: "keep",
   removedColors: [],
   key: "#00ff00",
@@ -601,7 +602,68 @@ function stabilize(images, s, palettes, shared) {
     }
   }
 }
-function paintResult(frame, image, removed, hardAlpha) {
+// The bounded search stops as soon as a gap is too large, reaches the edge,
+// or meets a translucent pixel. Diagonal openings count as part of the gap.
+function enclosedGap(image, start, limit, neighbors) {
+  const { data, width, height } = image;
+  const gap = new Set([start]);
+  for (const p of gap) {
+    const x = p % width;
+    if (x === 0 || x === width - 1 || p < width || p >= width * (height - 1))
+      return null;
+    for (const [step] of neighbors) {
+      const next = p + step;
+      const alpha = data[4 * next + 3];
+      if (alpha === 255) continue;
+      if (alpha !== 0) return null;
+      gap.add(next);
+      if (gap.size > limit) return null;
+    }
+  }
+  return gap;
+}
+
+export function fillTinyGaps(image, maxArea) {
+  const limit = Math.min(4, Math.trunc(maxArea));
+  if (!(limit > 0)) return 0;
+  const { data, width, height } = image;
+  const neighbors = [
+    [-width, 2], [-1, 2], [1, 2], [width, 2],
+    [-width - 1, 1], [-width + 1, 1], [width - 1, 1], [width + 1, 1],
+  ];
+  let filled = 0;
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const p = y * width + x;
+      // An enclosed hole has a left border. Skip transparent background runs.
+      if (data[4 * p + 3] || data[4 * (p - 1) + 3] !== 255) continue;
+      const gap = enclosedGap(image, p, limit, neighbors);
+      if (!gap) continue;
+      for (const cell of gap) {
+        const votes = new Map();
+        let bestScore = 0, donor = 0;
+        for (const [step, weight] of neighbors) {
+          const neighbor = cell + step;
+          // Vote with original swatches, even while filling a multi-pixel gap.
+          if (gap.has(neighbor)) continue;
+          const i = 4 * neighbor;
+          const color = colorKey(data[i], data[i + 1], data[i + 2]);
+          const score = (votes.get(color) || 0) + weight;
+          votes.set(color, score);
+          if (score > bestScore) {
+            bestScore = score;
+            donor = i;
+          }
+        }
+        data.set(data.subarray(donor, donor + 4), 4 * cell);
+      }
+      filled += gap.size;
+    }
+  }
+  return filled;
+}
+
+function paintResult(frame, image, removed, hardAlpha, gapFillMaxArea) {
   if (removed.size) {
     // At partial opacity the browser's premultiplied canvas can round RGB.
     // Match what the eyedropper samples, keeping other pixels' original bytes.
@@ -614,7 +676,9 @@ function paintResult(frame, image, removed, hardAlpha) {
         image.data.fill(0, i, i + 4);
     }
   }
-  return paint(frame, image);
+  const filled = fillTinyGaps(image, gapFillMaxArea);
+  paint(frame, image);
+  return filled;
 }
 export async function convertPixels(frames, settings = {}, options = {}) {
   if (!frames.length) throw Error("Choose at least one frame to convert.");
@@ -680,14 +744,22 @@ export async function convertPixels(frames, settings = {}, options = {}) {
       .filter((hex) => typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex))
       .map((hex) => Number.parseInt(hex.slice(1), 16)),
   );
-  return {
-    frames: canvases.map((c, i) => {
-      paintResult(c, images[i], removed, s.hardAlpha || s.palette === "SNES");
-      if (s.fit !== "tight") return c;
-      const bounds = alphaBounds(c);
+  const filledPixels = [];
+  for (let i = 0; i < canvases.length; i++) {
+    if (s.gapFillMaxArea > 0) await report("Filling gaps in", i + 1);
+    const frame = canvases[i];
+    filledPixels.push(paintResult(
+      frame, images[i], removed, s.hardAlpha || s.palette === "SNES", s.gapFillMaxArea,
+    ));
+    if (s.fit === "tight") {
+      const bounds = alphaBounds(frame);
       geometry[i].output = bounds || emptyRect();
-      return crop(c, bounds);
-    }),
+      canvases[i] = crop(frame, bounds);
+    }
+  }
+  return {
+    frames: canvases,
+    filledPixels,
     geometry,
     palette: palettes[0],
     palettes,

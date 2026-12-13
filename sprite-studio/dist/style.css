@@ -1881,7 +1881,7 @@ select::picker-icon {
   background: #2d244c;
   color: #dfd3ff;
 }
-:root[data-theme="dark"] .tp-stage {
+:root[data-theme="dark"] .tp-stage[data-theme="Checker"] {
   background: repeating-conic-gradient(#262236 0 25%, #2f2a42 0 50%) 0 0/18px 18px;
 }
 :root[data-theme="dark"] .tp-overlay,

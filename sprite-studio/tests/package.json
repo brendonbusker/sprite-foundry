@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "test:release": "node --test workflow.test.js remove-color.test.js analyzer-frame-edit.test.js"
+    "test:release": "node --test workflow.test.js remove-color.test.js analyzer-frame-edit.test.js fill-gaps.test.js"
   },
   "devDependencies": {
     "playwright": "1.62.1"

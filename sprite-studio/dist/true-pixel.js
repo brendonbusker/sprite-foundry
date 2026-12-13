@@ -194,7 +194,14 @@ function settingsPanel() {
     ) +
     disclosure(
       "Detail & edges",
-      box("edge", "Enhance edge detail") +
+      sel("gapFillMaxArea", "Fill tiny gaps", [
+        [0, "Off"],
+        [1, "Single pixels"],
+        [2, "Up to 2 pixels"],
+        [4, "Up to 4 pixels"],
+      ]) +
+        '<span class="tp-scale-dim">Fills enclosed transparent gaps with nearby sprite colors. Size is measured in output pixels before export scaling.</span>' +
+        box("edge", "Enhance edge detail") +
         range("edgeStrength", "Sharpen strength", 1, 200) +
         box("outline", "Darken outlines") +
         range("outlineThreshold", "Edge threshold", 5, 90) +
@@ -347,7 +354,7 @@ function prepareCompletedConversion(saved, sources, excluded, settings) {
     return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
   };
   const excludedIndices = new Set(excluded);
-  const result = { frames: [], geometry: [], palettes: [] };
+  const result = { frames: [], geometry: [], palettes: [], filledPixels: [] };
   for (const [i, entry] of saved.frames.entries()) {
     if (excludedIndices.has(i)) {
       projectCheck(entry === null, "excluded conversion frame");
@@ -378,6 +385,14 @@ function prepareCompletedConversion(saved, sources, excluded, settings) {
     result.frames.push(entry.image);
     result.geometry.push({ source, placement, output, scale });
     result.palettes.push(palettes[entry.palette]);
+    if (entry.filledPixels !== undefined) {
+      projectCheck(
+        Number.isInteger(entry.filledPixels) && entry.filledPixels >= 0 &&
+          entry.filledPixels <= output.w * output.h,
+        "filled pixel count",
+      );
+    }
+    result.filledPixels.push(entry.filledPixels);
   }
   return result;
 }
@@ -923,6 +938,7 @@ export function mountTruePixel(
       resultDetails.set(canvas, {
         geometry: result.geometry[i],
         palette: result.palettes?.[i] ?? result.palette,
+        filledPixels: settings.gapFillMaxArea ? result.filledPixels[i] : undefined,
       });
     });
   }
@@ -1158,6 +1174,11 @@ export function mountTruePixel(
     c.imageSmoothingEnabled = false;
     c.drawImage(src, 0, 0);
     dim.textContent = src.width + " × " + src.height + " px";
+    if (key === "output") {
+      const count = resultDetails.get(src)?.filledPixels;
+      if (count !== undefined)
+        dim.textContent += " · " + count + (count === 1 ? " pixel filled" : " pixels filled");
+    }
   }
   function placeCanvas(canvas, x, y, width, height) {
     canvas.style.width = width + "px";
@@ -1988,7 +2009,7 @@ export function mountTruePixel(
       }
       fields();
       if (key === "fps" || key === "scale") return;
-      if (key === "dither") {
+      if (key === "dither" || key === "gapFillMaxArea") {
         dirty({ preview: true, preservePalette: true });
         return;
       }
@@ -2234,7 +2255,7 @@ export function mountTruePixel(
     const entries = frames.map((_, i) => {
       const image = output.get(i);
       if (!image) return null;
-      const { palette, geometry } = resultDetails.get(image);
+      const { palette, geometry, filledPixels } = resultDetails.get(image);
       if (!paletteIds.has(palette)) {
         paletteIds.set(palette, palettes.length);
         palettes.push(palette.map((rgb) => [...rgb]));
@@ -2243,6 +2264,7 @@ export function mountTruePixel(
         image,
         palette: paletteIds.get(palette),
         geometry: structuredClone(geometry),
+        ...(filledPixels !== undefined ? { filledPixels } : {}),
       };
     });
     return { frames: entries, palettes };
