@@ -6,6 +6,7 @@ on:
     paths:
       - 'sprite-studio/dist/**'
       - '.github/workflows/pages.yml'
+      - '.github/scripts/check-pages.mjs'
   workflow_dispatch:
 
 permissions:
@@ -18,6 +19,8 @@ concurrency:
 jobs:
   package:
     runs-on: ubuntu-latest
+    outputs:
+      hashes: ${{ steps.hashes.outputs.manifest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,6 +52,11 @@ jobs:
             }
             console.log("Stamped dist assets with ?v=" + ver);
           '
+      - name: Record the packaged file contents
+        id: hashes
+        run: |
+          hashes=$(node .github/scripts/check-pages.mjs manifest sprite-studio/dist)
+          echo "manifest=$hashes" >> "$GITHUB_OUTPUT"
       - name: Upload the static site
         uses: actions/upload-pages-artifact@v5
         with:
@@ -58,12 +66,21 @@ jobs:
     needs: package
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+      - name: Verify the live studio files
+        env:
+          PAGES_HASHES: ${{ needs.package.outputs.hashes }}
+          PAGES_URL: ${{ steps.deployment.outputs.page_url }}
+        run: node .github/scripts/check-pages.mjs "$PAGES_URL"

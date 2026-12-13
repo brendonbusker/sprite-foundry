@@ -3,6 +3,20 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { withStudio } from "./browser.js";
 
+test("the studio opens with its layout, icons and a painted sprite preview", () =>
+  withStudio(async (page) => {
+    assert.equal(
+      await page.locator(".top-inner").evaluate((bar) => getComputedStyle(bar).display),
+      "flex",
+    );
+    assert(await page.locator("#auto-link svg").isVisible());
+    assert(await page.locator("#project-file").isEnabled());
+    assert(await page.locator("#preview-art").evaluate((canvas) => {
+      const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+      return data.some((value, index) => index % 4 === 3 && value > 0);
+    }));
+  }));
+
 test("a cropped sequence keeps its pixels through Analyzer, True Pixel and PNG export", () =>
   withStudio(async (page) => {
     const encoded = await page.evaluate(() =>
@@ -122,20 +136,21 @@ test("leaving a tool before it loads keeps the editor active", () =>
     const gate = new Promise((done) => {
       release = done;
     });
-    await page.route("**/true-pixel.js", async (route) => {
+    const moduleURL = /\/true-pixel\.js(?:\?.*)?$/;
+    await page.route(moduleURL, async (route) => {
       await gate;
       await route.continue();
     });
-    const requested = page.waitForRequest("**/true-pixel.js");
+    const requested = page.waitForRequest(moduleURL);
     await page.locator("#pixel-link").click();
-    await requested;
+    const request = await requested;
     await page.locator("#auto-link").click();
     await page.locator("#auto-page").waitFor();
-    const downloaded = page.waitForResponse("**/true-pixel.js");
+    const downloaded = page.waitForResponse(moduleURL);
     release();
     await (await downloaded).finished();
     // Await module evaluation, including its imports, before checking the route.
-    await page.evaluate(() => import("./true-pixel.js").then(() => undefined));
+    await page.evaluate((url) => import(url).then(() => undefined), request.url());
     assert.equal(await page.locator("#true-pixel-page canvas").count(), 0);
     await page.locator("#pixel-link").click();
     await page.locator("#true-pixel-page [data-cell=output] canvas").waitFor();
