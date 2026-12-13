@@ -66,6 +66,12 @@ test("True Pixel restores cropped sources, exclusions, video and manual export w
     await action("exclude").click();
     await root.locator('[data-frame="0"]').click();
     await root.locator('[data-frame="1"]').click({ modifiers: ["Control"] });
+    await root.evaluate(async (el) => {
+      const { prepareTruePixelProject } = await import("./true-pixel.js");
+      const project = el._pixel.captureProject();
+      project.settings.removedColors = ["#00FF11", "#00ff11"];
+      el._pixel.restoreProject(prepareTruePixelProject(project));
+    });
     const sheet = async () => {
       await action("export").click();
       const dl = page.waitForEvent("download");
@@ -107,6 +113,10 @@ test("True Pixel restores cropped sources, exclusions, video and manual export w
           ],
         },
         { ...capture, settings: { ...capture.settings, palette: "Unknown" } },
+        {
+          ...capture,
+          settings: { ...capture.settings, removedColors: ["green"] },
+        },
         { ...capture, excluded: [0, 1, 2] },
         { ...capture, completed: { ...capture.completed, palettes: [] } },
         {
@@ -140,6 +150,7 @@ test("True Pixel restores cropped sources, exclusions, video and manual export w
     assert.deepEqual(saved.marked, [0, 1]);
     assert.equal(saved.index, 1);
     assert.equal(saved.settings.fps, 7.25);
+    assert.deepEqual(saved.settings.removedColors, ["#00ff11"]);
     await page.click("#auto-link");
     const installed = await page.evaluate(() => {
       const api = document.querySelector("#true-pixel-page")._pixel;
@@ -280,6 +291,7 @@ test("a pending conversion cannot overwrite a restored manual project", () =>
       r.settings.width = 47;
       r.settings.height = 43;
       r.settings.lock = false;
+      delete r.settings.removedColors;
       r.preview = false;
       delete r.completed; // Older project files contain editable sources only.
       window.restoredManual = prepareTruePixelProject(r);
@@ -312,5 +324,9 @@ test("a pending conversion cannot overwrite a restored manual project", () =>
     assert.equal(
       await root.locator('[data-setting="auto"]').isChecked(),
       false,
+    );
+    assert.deepEqual(
+      await root.evaluate((el) => el._pixel.captureProject().settings.removedColors),
+      [],
     );
   }));

@@ -15,6 +15,7 @@ From this folder, run `node serve.mjs` and open [Sprite Foundry](http://127.0.0.
 3. Open **Background & processing** to key out a screen color or run foreground extraction on your device. Use the alpha controls and alignment settings to refine the frames. Right-click a timeline frame to reposition, exclude, duplicate or download it.
 4. Use **True Pixel** to set the output resolution and palette. Choose **Game Boy Advance (GBA)** for a 16- or 256-entry palette derived from the artwork, with one entry reserved for transparency. Choose a dithering method and drag **Dither intensity** to preview it on the current frame. You can also import a video or still image directly into True Pixel.
    **Super Nintendo (SNES)** builds one sprite palette with up to 15 visible colors from the SNES's 32,768-color range and one transparent entry. Leave **Use one palette across all frames** checked for consistent colors throughout the animation. **Alpha cutoff** sets which edge pixels stay visible.
+   To clean up leftover specks, choose **Remove color** under the conversion preview and click a pixel in **Pixel Result**. Every matching RGB color becomes transparent across the output frames. Click its hex code under **Removed colors** to restore it.
 5. Use **Sprite Analyzer** to select frames, define animation sections and adjust hitboxes. Save a sprite set to retain analyzer work.
 6. Export a transparent PNG sheet, a sheet with atlas data or individual frames. Use **Asset library** to keep named versions across sessions in this browser.
 

@@ -49,6 +49,7 @@ const paths = {
   eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
   save: '<path d="M3 3h15l3 3v15H3zM7 3v6h9V3M7 21v-8h10v8"/>',
   pointer: '<path d="m5 3 15 10-8 1-4 7z"/>',
+  eyedropper: '<path d="m13 6 5 5M14 7l4-4a2 2 0 0 1 3 3l-4 4M14 8 4 18l-1 3 3-1L16 10"/>',
   frame:
     '<path d="M4 8V4h4m8 0h4v4m0 8v4h-4M8 20H4v-4"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
   trash: '<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15"/>',

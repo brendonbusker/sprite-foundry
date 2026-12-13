@@ -63,6 +63,7 @@ export const pixelDefaults = {
   hardAlpha: true,
   alphaCutoff: 128,
   background: "keep",
+  removedColors: [],
   key: "#00ff00",
   tolerance: 20,
   prekey: true,
@@ -600,6 +601,21 @@ function stabilize(images, s, palettes, shared) {
     }
   }
 }
+function paintResult(frame, image, removed, hardAlpha) {
+  if (removed.size) {
+    // At partial opacity the browser's premultiplied canvas can round RGB.
+    // Match what the eyedropper samples, keeping other pixels' original bytes.
+    const sample = hardAlpha ? image.data : pixels(paint(frame, image)).data;
+    for (let i = 0; i < sample.length; i += 4) {
+      if (
+        sample[i + 3] &&
+        removed.has(colorKey(sample[i], sample[i + 1], sample[i + 2]))
+      )
+        image.data.fill(0, i, i + 4);
+    }
+  }
+  return paint(frame, image);
+}
 export async function convertPixels(frames, settings = {}, options = {}) {
   if (!frames.length) throw Error("Choose at least one frame to convert.");
   const s = { ...pixelDefaults, ...settings },
@@ -659,9 +675,14 @@ export async function convertPixels(frames, settings = {}, options = {}) {
   }
   stabilize(images, s, palettes, shared);
   options.signal?.throwIfAborted();
+  const removed = new Set(
+    (Array.isArray(s.removedColors) ? s.removedColors : [])
+      .filter((hex) => typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex))
+      .map((hex) => Number.parseInt(hex.slice(1), 16)),
+  );
   return {
     frames: canvases.map((c, i) => {
-      paint(c, images[i]);
+      paintResult(c, images[i], removed, s.hardAlpha || s.palette === "SNES");
       if (s.fit !== "tight") return c;
       const bounds = alphaBounds(c);
       geometry[i].output = bounds || emptyRect();

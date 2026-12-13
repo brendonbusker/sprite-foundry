@@ -245,6 +245,15 @@ function settingsPanel() {
     )
   );
 }
+function readRemovedColors(colors = []) {
+  projectCheck(
+    Array.isArray(colors) &&
+      colors.every((color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color)),
+    "setting removedColors",
+  );
+  return [...new Set(colors.map((color) => color.toLowerCase()))];
+}
+
 // Read the same bounds and choices that the settings panel offers. The
 // detached controls never change the currently open workspace.
 function projectSettings(raw) {
@@ -254,10 +263,14 @@ function projectSettings(raw) {
   );
   const template = document.createElement("template");
   template.innerHTML = settingsPanel();
-  const settings = { ...pixelDefaults };
+  const settings = structuredClone(pixelDefaults);
   for (const [key, fallback] of Object.entries(pixelDefaults)) {
     if (!Object.hasOwn(raw, key)) continue;
     const value = raw[key];
+    if (key === "removedColors") {
+      settings[key] = readRemovedColors(value);
+      continue;
+    }
     const field = template.content.querySelector(
       '[data-setting="' + key + '"]',
     );
@@ -630,7 +643,8 @@ export function mountTruePixel(
     icon("plus", 13) +
     "</button>" +
     btn("recenter", "Recenter", "adjust") +
-    "</div></section>" +
+    btn("remove-color", "Remove color", "eyedropper") +
+    '</div><div class="tp-color-cleanup" hidden><span data-pick-hint role="status" hidden>Pick a pixel in the result or a palette swatch to remove that color from every frame.</span><div class="tp-row" data-removed-row hidden><span>Removed colors</span><div class="tp-row" data-removed-colors role="group" aria-label="Restore removed colors"></div></div></div></section>' +
     '<section class="tp-card"><div class="tp-cardhead"><h2>' +
     icon("film", 17) +
     'Frame queue</h2><span class="tp-meta" data-count></span></div><div class="tp-strip" aria-label="Source frame list"></div><div class="tp-queuefoot"><div class="tp-row">' +
@@ -648,6 +662,7 @@ export function mountTruePixel(
   button("prev").setAttribute("aria-label", "Previous frame");
   button("next").setAttribute("aria-label", "Next frame");
   button("recenter").title = "Center both previews at the current zoom";
+  button("remove-color").title = "Pick an exact result color to make transparent across all frames";
   // On a phone, keep live controls within sight of the preview.
   const scrubbers = q(".tp-scrubbers");
   const ditherControls = q(".tp-dither-controls");
@@ -695,7 +710,7 @@ export function mountTruePixel(
     panX = 0,
     panY = 0,
     drag = null,
-    picking = false,
+    picking = null,
     gridOn = false,
     loader = false,
     active = true;
@@ -834,6 +849,7 @@ export function mountTruePixel(
   ]);
   const formatRead = (k, val) => val + (percentReadKeys.has(k) ? "%" : "");
   function fields() {
+    renderRemovedColors();
     all("[data-setting]").forEach((f) => {
       const k = f.dataset.setting;
       if (f.type === "checkbox") f.checked = settings[k];
@@ -890,6 +906,7 @@ export function mountTruePixel(
     button("restore").disabled = !excluded.size;
     button("crop").disabled = !has;
     button("undoCrop").hidden = !cropHistory.length;
+    updatePickButton();
     for (const a of ["editor", "analyzer", "export"])
       button(a).disabled = !any || !!busy;
     button("showcase").disabled = !any || !!busy || excluded.has(index);
@@ -937,6 +954,45 @@ export function mountTruePixel(
   }
   function displayedResult() {
     return liveFrame?.index === index ? liveFrame.canvas : output.get(index);
+  }
+  function canPickResult() {
+    return !excluded.has(index) && (
+      (liveFrame?.index === index && liveFrame.revision === ver) ||
+      (outputVersion === ver && output.has(index))
+    );
+  }
+  function updatePickButton() {
+    const control = button("remove-color");
+    control.disabled = !canPickResult() && picking !== "output";
+    control.setAttribute("aria-pressed", String(picking === "output"));
+  }
+  function renderRemovedColors() {
+    const colors = settings.removedColors;
+    const holder = q("[data-removed-colors]");
+    holder.replaceChildren(...colors.map((hex) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "tp-btn tp-restore-color";
+      chip.dataset.restoreColor = hex;
+      chip.style.setProperty("--removed-color", hex);
+      chip.title = "Restore " + hex + " in every frame";
+      chip.setAttribute("aria-label", chip.title);
+      chip.textContent = hex;
+      chip.insertAdjacentHTML("beforeend", icon("close", 12));
+      return chip;
+    }));
+    q("[data-removed-row]").hidden = !colors.length;
+    q(".tp-color-cleanup").hidden = !colors.length && picking !== "output";
+  }
+  function changeRemovedColor(hex, remove) {
+    stopPicking();
+    if (settings.removedColors.includes(hex) === remove) return;
+    settings.removedColors = remove
+      ? [...settings.removedColors, hex]
+      : settings.removedColors.filter((color) => color !== hex);
+    renderRemovedColors();
+    dirty({ preview: true, preservePalette: true });
+    studio.notify?.((remove ? "Removed " : "Restored ") + hex + " across all frames.");
   }
   function maybeConvert() {
     if (autoDue && !liveTick && !liveJob && active && settings.auto) {
@@ -1176,10 +1232,14 @@ export function mountTruePixel(
           const swatch = document.createElement("button");
           swatch.type = "button";
           swatch.className = "tp-swatch";
-          swatch.title = "Copy " + hex;
-          swatch.setAttribute("aria-label", "Copy color " + hex);
+          swatch.dataset.swatch = hex;
+          labelSwatch(swatch);
           swatch.style.backgroundColor = hex;
           swatch.onclick = () => {
+            if (picking === "output") {
+              if (canPickResult()) changeRemovedColor(hex, true);
+              return;
+            }
             navigator.clipboard
               ?.writeText(hex)
               .then(() => studio.notify?.("Copied " + hex))
@@ -1198,6 +1258,7 @@ export function mountTruePixel(
           ? "PREVIOUS RESULT"
           : "PIXEL RESULT";
     scaledDimensions();
+    updatePickButton();
     // New source or output geometry still needs to share the current camera.
     view();
   }
@@ -1329,6 +1390,7 @@ export function mountTruePixel(
     name = title || "Sprite";
     sourceClip = clip;
     settings.loop = loop;
+    settings.removedColors = [];
     index = 0;
     marked.clear();
     excluded.clear();
@@ -1412,6 +1474,7 @@ export function mountTruePixel(
     }
     const ids = included();
     if (!ids.length) return;
+    stopPicking();
     active = true;
     play = true;
     button("play").innerHTML = icon("pause", 15) + "Pause";
@@ -1487,9 +1550,19 @@ export function mountTruePixel(
     };
     refresh();
     find("[data-do=load]").onclick = () => {
-      if (!profiles[saved.value]) return;
-      settings = { ...pixelDefaults, ...profiles[saved.value] };
-      settings.gbaEntries = Number(settings.gbaEntries) === 256 ? 256 : 16;
+      const profile = profiles[saved.value];
+      if (!profile) return;
+      try {
+        settings = {
+          ...pixelDefaults,
+          ...profile,
+          gbaEntries: Number(profile.gbaEntries) === 256 ? 256 : 16,
+          removedColors: readRemovedColors(profile.removedColors),
+        };
+      } catch {
+        note("This profile contains an invalid removed color.");
+        return;
+      }
       if (settings.lock)
         setResolution("target", Math.max(settings.width, settings.height));
       fields();
@@ -1503,7 +1576,7 @@ export function mountTruePixel(
         return;
       }
       profiles = Object.assign(Object.create(null), profiles, {
-        [n]: { ...settings },
+        [n]: structuredClone(settings),
       });
       try {
         localStorage.setItem(profileStorage, JSON.stringify(profiles));
@@ -1728,6 +1801,11 @@ export function mountTruePixel(
     drawStrip();
   }
   root.addEventListener("click", async (e) => {
+    const restore = e.target.closest("[data-restore-color]");
+    if (restore) {
+      changeRemovedColor(restore.dataset.restoreColor, false);
+      return;
+    }
     const tile = e.target.closest("[data-frame]");
     if (tile) {
       stop();
@@ -1833,11 +1911,13 @@ export function mountTruePixel(
           view();
           break;
         case "sample":
-          picking = true;
-          root.classList.add("tp-picking");
+          setPicking("source");
           status(
             "Click a pixel in the original preview to sample the background.",
           );
+          break;
+        case "remove-color":
+          setPicking(picking === "output" ? null : "output");
           break;
         case "export":
           await exportMenu();
@@ -1984,6 +2064,11 @@ export function mountTruePixel(
       root.style.setProperty("--tp-stagecolor", f.value);
   });
   root.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && picking) {
+      stopPicking();
+      e.preventDefault();
+      return;
+    }
     if (
       ["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(e.target.tagName) &&
       !e.target.closest("[data-frame]")
@@ -2025,9 +2110,24 @@ export function mountTruePixel(
   const previewSize = new ResizeObserver(layoutComparison);
   previewSize.observe(stageSource.parentElement);
   previewSize.observe(stageResult.parentElement);
+  function labelSwatch(swatch) {
+    const hex = swatch.dataset.swatch;
+    swatch.disabled = picking === "output" && settings.removedColors.includes(hex);
+    swatch.title = (picking === "output" ? "Remove color " : "Copy color ") + hex;
+    swatch.setAttribute("aria-label", swatch.title);
+  }
+  function setPicking(mode) {
+    if (mode) stop();
+    picking = mode;
+    root.classList.toggle("tp-picking", mode === "source");
+    root.classList.toggle("tp-picking-result", mode === "output");
+    q("[data-pick-hint]").hidden = mode !== "output";
+    q(".tp-color-cleanup").hidden = mode !== "output" && !settings.removedColors.length;
+    all("[data-swatch]").forEach(labelSwatch);
+    updatePickButton();
+  }
   function stopPicking() {
-    picking = false;
-    root.classList.remove("tp-picking");
+    if (picking) setPicking(null);
   }
   function endPan(event) {
     if (!drag || (event && event.pointerId !== drag.id)) return;
@@ -2053,27 +2153,31 @@ export function mountTruePixel(
       (e.button !== 0 && e.button !== 1)
     )
       return;
-    if (
-      picking &&
-      e.button === 0 &&
-      stageSource.parentElement.contains(e.target)
-    ) {
+    const stage = picking === "output" ? stageResult : stageSource;
+    if (picking && e.button === 0 && stage.parentElement.contains(e.target)) {
       e.preventDefault();
-      stopPicking();
-      const r = stageSource.getBoundingClientRect(),
-        x = Math.floor(((e.clientX - r.left) * stageSource.width) / r.width),
-        y = Math.floor(((e.clientY - r.top) * stageSource.height) / r.height);
+      if (picking === "output" && !canPickResult()) return;
+      const image = picking === "output" ? displayedResult() : frames[index];
+      const r = stage.getBoundingClientRect(),
+        x = Math.floor(((e.clientX - r.left) * image.width) / r.width),
+        y = Math.floor(((e.clientY - r.top) * image.height) / r.height);
       const inside =
-        x >= 0 && x < stageSource.width && y >= 0 && y < stageSource.height;
+        x >= 0 && x < image.width && y >= 0 && y < image.height;
       const sample =
-        inside && stageSource.getContext("2d").getImageData(x, y, 1, 1).data;
+        inside && image.getContext("2d").getImageData(x, y, 1, 1).data;
       if (!sample || sample[3] === 0) {
-        note(
-          "Pick a visible source color. For an already transparent background, choose Preserve source alpha.",
-        );
+        studio.notify?.(picking === "output"
+          ? "Pick a visible pixel in the result."
+          : "Pick a visible pixel in the original.");
         return;
       }
-      settings.key = colorString(Array.from(sample.subarray(0, 3)));
+      const color = colorString(Array.from(sample.subarray(0, 3)));
+      if (picking === "output") {
+        changeRemovedColor(color, true);
+        return;
+      }
+      stopPicking();
+      settings.key = color;
       settings.background = "color";
       fields();
       dirty();
@@ -2147,7 +2251,7 @@ export function mountTruePixel(
     return {
       name,
       originals: [...originals],
-      settings: { ...settings },
+      settings: structuredClone(settings),
       completed: captureCompletedConversion(),
       sourceClip: sourceClip
         ? { file: sourceClip.file, options: { ...sourceClip.options } }
@@ -2202,7 +2306,7 @@ export function mountTruePixel(
     liveFrame = null;
     preparedSourceCache = {};
     resetOutput();
-    settings = { ...prepared.settings };
+    settings = structuredClone(prepared.settings);
     originals = [...prepared.originals];
     frames = [...prepared.frames];
     name = prepared.name;

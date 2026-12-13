@@ -448,8 +448,39 @@
     repeating-linear-gradient(90deg, transparent 0 11px, #544d7427 11px 12px),
     repeating-linear-gradient(0deg, transparent 0 11px, #544d7427 11px 12px);
 }
-.tp-picking [data-cell="source"] .tp-stage {
+.tp-picking [data-cell="source"] .tp-stage,
+.tp-picking-result [data-cell="output"] .tp-stage {
   cursor: crosshair;
+}
+.tp-root [data-do="remove-color"][aria-pressed="true"] {
+  outline: 2px solid var(--tp-accent);
+  outline-offset: -2px;
+}
+.tp-color-cleanup {
+  display: grid;
+  gap: 8px;
+  padding: 8px 15px 10px;
+  border-top: 1px solid var(--tp-border);
+  color: var(--tp-dim);
+  font-size: 0.8rem;
+}
+.tp-color-cleanup [data-removed-colors] {
+  max-height: 7rem;
+  overflow-y: auto;
+  padding: 2px;
+}
+.tp-color-cleanup .tp-restore-color {
+  min-height: 26px;
+  padding: 3px 6px;
+  font: 0.74rem var(--mono, monospace);
+}
+.tp-restore-color::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  background: var(--removed-color);
+  border: 1px solid var(--tp-border);
+  border-radius: 3px;
 }
 .tp-playbar {
   padding: 11px 15px;
