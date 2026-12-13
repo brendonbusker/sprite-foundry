@@ -242,6 +242,28 @@ async function cutout(src, s, signal) {
   }
   return f;
 }
+async function prepareSource(frame, s, { signal, preparedSourceCache: cache }) {
+  if (s.background === "keep" || (!s.prekey && s.background !== "neural"))
+    return frame;
+  if (cache?.frame !== frame) return cutout(frame, s, signal);
+  // Resolution changes can share the selected frame's full-size matte.
+  // The same in-flight job may serve a draft and the subsequent full conversion.
+  const key = [s.background, s.key, s.tolerance, s.despill, s.passes].join("|");
+  let entry = cache.entry;
+  if (entry?.source !== frame || entry.key !== key) {
+    entry = { source: frame, key, task: cutout(frame, s) };
+    cache.entry = entry;
+  }
+  let prepared;
+  try {
+    prepared = await entry.task;
+  } catch (error) {
+    if (entry === cache.entry) delete cache.entry;
+    throw error;
+  }
+  signal?.throwIfAborted();
+  return prepared;
+}
 function enhance(im, s) {
   if (!s.edge && !s.outline) return im;
   const d = im.data,
@@ -444,12 +466,11 @@ export async function convertPixels(frames, settings = {}, options = {}) {
     options.signal?.throwIfAborted();
     options.onProgress?.(stage, i, frames.length);
     await yieldUI();
+    options.signal?.throwIfAborted();
   };
   for (let i = 0; i < frames.length; i++) {
     await report("Preparing", i + 1);
-    let f = frames[i];
-    if (s.prekey || s.background === "neural")
-      f = await cutout(f, s, options.signal);
+    let f = await prepareSource(frames[i], s, options);
     let sourceRect = fullRect(f);
     if (s.fit === "stretch") {
       const bounds = alphaBounds(f);

@@ -326,6 +326,13 @@ export function mountTruePixel(root, studio, initialClip = null) {
     ver = 0,
     outputVersion = -1,
     debounce = 0,
+    autoDue = false,
+    resolutionPointer = null,
+    liveMode = false,
+    liveFrame = null,
+    liveJob = null,
+    liveTick = 0,
+    preparedSourceCache = {},
     played = 0,
     play = false,
     zoom = 1,
@@ -424,16 +431,20 @@ export function mountTruePixel(root, studio, initialClip = null) {
   }
   function applyResolutionInput(axis, value) {
     const changed = setResolution(axis, value);
-    fields();
+    for (const k of ["width", "height"])
+      q('[data-setting="' + k + '"]').value = settings[k];
+    resolutionFields();
     if (changed) dirty(true);
   }
   function scaledDimensions() {
     const readout = q("[data-scaled-size]");
     const frame =
       settings.fit === "tight"
-        ? outputVersion === ver
-          ? output.get(index)
-          : null
+        ? liveFrame?.index === index && liveFrame.revision === ver
+          ? liveFrame.canvas
+          : outputVersion === ver
+            ? output.get(index)
+            : null
         : settings;
     readout.hidden = !frame;
     readout.textContent = frame
@@ -513,16 +524,92 @@ export function mountTruePixel(root, studio, initialClip = null) {
     q("[data-swatches]").replaceChildren();
     outputVersion = -1;
   }
-  function dirty(keepPreview = false) {
+  function cancelLiveWork() {
+    cancelAnimationFrame(liveTick);
+    liveTick = 0;
+    liveJob?.abort();
+    liveJob = null;
+  }
+  function displayedResult() {
+    return liveFrame?.index === index ? liveFrame.canvas : output.get(index);
+  }
+  function maybeConvert() {
+    if (autoDue && !liveTick && !liveJob && active && settings.auto) {
+      autoDue = false;
+      convert(true).catch(showError);
+    }
+  }
+  function scheduleAuto(delay = 280) {
     clearTimeout(debounce);
+    autoDue = false;
+    if (
+      settings.auto &&
+      active &&
+      frames.length &&
+      resolutionPointer === null
+    ) {
+      debounce = setTimeout(() => {
+        autoDue = true;
+        maybeConvert();
+      }, delay);
+    }
+  }
+  function queueLive() {
+    if (
+      !active ||
+      !liveMode ||
+      play ||
+      !frames[index] ||
+      excluded.has(index) ||
+      liveTick ||
+      liveJob ||
+      (liveFrame?.index === index && liveFrame.revision === ver)
+    )
+      return;
+    liveTick = requestAnimationFrame(async () => {
+      liveTick = 0;
+      const revision = ver,
+        selected = index;
+      const controller = new AbortController();
+      liveJob = controller;
+      preparedSourceCache.frame = frames[selected];
+      try {
+        const result = await convertPixels([frames[selected]], settings, {
+          signal: controller.signal,
+          preparedSourceCache,
+        });
+        if (controller.signal.aborted || !active || selected !== index) return;
+        const canvas = result.frames[0];
+        geometryByResult.set(canvas, result.geometry[0]);
+        liveFrame = { index: selected, revision, canvas };
+        paintResult();
+      } catch (e) {
+        if (!controller.signal.aborted) showError(e);
+      } finally {
+        if (liveJob === controller) {
+          liveJob = null;
+          // Finish one useful frame during a continuous drag, then skip all
+          // superseded sizes and jump directly to the newest settings.
+          if (revision !== ver) queueLive();
+          maybeConvert();
+        }
+      }
+    });
+  }
+  function dirty(keepPreview = false) {
     busy?.abort();
     ver++;
     stop();
-    if (keepPreview && output.size) {
+    liveMode = keepPreview && !!frames.length;
+    if (liveMode) {
       outputVersion = -1;
-      q('[data-cell="output"] .tp-overlay').textContent = "PREVIOUS RESULT";
+      if (!liveFrame && output.has(index))
+        q('[data-cell="output"] .tp-overlay').textContent = "PREVIOUS RESULT";
       scaledDimensions();
+      queueLive();
     } else {
+      cancelLiveWork();
+      liveFrame = null;
       resetOutput();
       paintPreview();
     }
@@ -532,24 +619,29 @@ export function mountTruePixel(root, studio, initialClip = null) {
         ? "Settings changed. Convert the selected frames."
         : "Choose a source.",
     );
-    if (settings.auto && active && frames.length)
-      debounce = setTimeout(() => convert().catch(showError), 280);
+    scheduleAuto();
   }
   function showError(e) {
     if (e.name !== "AbortError")
       note(e.message || "The conversion could not finish.");
   }
-  async function convert() {
+  async function convert(automatic = false) {
     clearTimeout(debounce);
+    autoDue = false;
+    liveMode = false;
+    cancelLiveWork();
     if (ready()) return true;
     const chosen = included();
     if (!chosen.length) throw Error("Restore or import at least one frame.");
     const revision = ver;
-    if (busy?.revision === revision) return busy.promise;
+    if (busy?.revision === revision && !busy.signal.aborted)
+      return busy.promise;
     busy?.abort();
     const controller = new AbortController();
     controller.revision = revision;
+    controller.automatic = automatic;
     busy = controller;
+    preparedSourceCache.frame = frames[index];
     stop();
     updateButtons();
     controller.promise = (async () => {
@@ -559,6 +651,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           settings,
           {
             signal: controller.signal,
+            preparedSourceCache,
             onProgress: (stage, i, n) =>
               status(stage + " " + i + " of " + n + " frames…"),
           },
@@ -568,6 +661,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           geometryByResult.set(canvas, result.geometry[i]),
         );
         output = new Map(chosen.map((i, j) => [i, result.frames[j]]));
+        liveFrame = null;
         resultPalette = result.palette;
         outputVersion = revision;
         q("[data-swatches]").replaceChildren(
@@ -642,7 +736,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     );
     if (!width || !height) return;
     const referenceScale = Math.min(width / src.width, height / src.height);
-    const result = output.get(index),
+    const result = displayedResult(),
       geometry = result && geometryByResult.get(result);
     const w = src.width * referenceScale,
       h = src.height * referenceScale;
@@ -682,16 +776,22 @@ export function mountTruePixel(root, studio, initialClip = null) {
     panY = 0;
     view();
   }
-  function paintPreview() {
-    draw(stageSource, frames[index], "source");
-    draw(stageResult, output.get(index), "output");
+  function paintResult() {
+    draw(stageResult, displayedResult(), "output");
     layoutComparison();
     q('[data-cell="output"] .tp-overlay').textContent =
-      output.has(index) && outputVersion !== ver
-        ? "PREVIOUS RESULT"
-        : "PIXEL RESULT";
+      liveFrame?.index === index
+        ? "LIVE PREVIEW"
+        : output.has(index) && outputVersion !== ver
+          ? "PREVIOUS RESULT"
+          : "PIXEL RESULT";
     scaledDimensions();
+    // New source or output geometry still needs to share the current camera.
     view();
+  }
+  function paintPreview() {
+    draw(stageSource, frames[index], "source");
+    paintResult();
     for (const tile of thumbnails.children) {
       const n = +tile.dataset.frame;
       tile.setAttribute("aria-pressed", String(index === n));
@@ -728,14 +828,19 @@ export function mountTruePixel(root, studio, initialClip = null) {
     updateButtons();
   }
   function selectFrame(i) {
-    index = clamp(i, 0, frames.length - 1);
+    const next = clamp(i, 0, frames.length - 1);
+    if (index !== next) cancelLiveWork();
+    index = next;
     paintPreview();
+    queueLive();
+    maybeConvert();
   }
   function source(fs, title, fps, loop = true, clip = null) {
     if (!fs?.length) return;
     busy?.abort();
     stop();
     frames = [...fs];
+    preparedSourceCache = {};
     name = title || "Sprite";
     sourceClip = clip;
     settings.loop = loop;
@@ -1284,7 +1389,14 @@ export function mountTruePixel(root, studio, initialClip = null) {
       fields();
       if (key === "fps" || key === "scale") return;
       if (key === "auto") {
-        if (settings.auto && !ready()) dirty();
+        if (!settings.auto && busy?.automatic) {
+          busy.abort();
+          if (liveFrame) liveMode = true;
+          status(
+            "Auto convert is off. Convert the selected frames when ready.",
+          );
+        }
+        if (!settings.auto || !ready()) scheduleAuto();
         return;
       }
       dirty();
@@ -1299,6 +1411,26 @@ export function mountTruePixel(root, studio, initialClip = null) {
       q(".tp-split").classList.toggle("tp-gridded", gridOn);
     }
   });
+  // Native range inputs fire change differently for mouse, touch and keyboard.
+  // Keep converting just the selected frame until a pointer gesture ends.
+  root.addEventListener("pointerdown", (e) => {
+    if (
+      e.isPrimary &&
+      e.button === 0 &&
+      e.target.matches("[data-resolution]")
+    ) {
+      resolutionPointer = e.pointerId;
+      clearTimeout(debounce);
+      autoDue = false;
+    }
+  });
+  function finishResolutionDrag(e) {
+    if (e.pointerId !== resolutionPointer) return;
+    resolutionPointer = null;
+    if (!ready()) scheduleAuto(0);
+  }
+  window.addEventListener("pointerup", finishResolutionDrag);
+  window.addEventListener("pointercancel", finishResolutionDrag);
   root.addEventListener("input", (e) => {
     const f = e.target;
     if (f.dataset.resolution) {
@@ -1447,13 +1579,16 @@ export function mountTruePixel(root, studio, initialClip = null) {
       endPan();
       stop();
       clearTimeout(debounce);
+      autoDue = false;
+      resolutionPointer = null;
+      cancelLiveWork();
       busy?.abort();
     },
     refresh() {
       active = true;
-      if (!ready() && !busy && settings.auto && frames.length) {
-        clearTimeout(debounce);
-        debounce = setTimeout(() => convert().catch(showError), 60);
+      if (!ready() && (!busy || busy.signal.aborted)) {
+        queueLive();
+        scheduleAuto(60);
       }
     },
   };
