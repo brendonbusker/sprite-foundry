@@ -46,6 +46,8 @@ await check("Named presets reproduce every swatch", async () => {
     "PICO-8": [16, [255, 0, 77]],
     "Sweetie-16": [16, [239, 125, 87]],
     "Endesga 32": [32, [190, 74, 47]],
+    "Neon 5": [5, [79, 221, 206]],
+    SLSO8: [8, [255, 170, 94]],
     "Game Boy": [4, [15, 56, 15]],
     CGA: [16, [170, 85, 0]],
     NES: [54, [0, 60, 118]],
