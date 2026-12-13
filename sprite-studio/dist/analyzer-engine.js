@@ -15,7 +15,11 @@ export function ctx(c) {
   return x;
 }
 
-export function frameRect(s, i) {
+export function frameCount(s) {
+  return s.count ?? s.grid.cols * s.grid.rows;
+}
+
+function cellRect(s, i) {
   const { cols, rows, mx, my, gx, gy } = s.grid,
     col = i % cols,
     row = Math.floor(i / cols);
@@ -29,6 +33,12 @@ export function frameRect(s, i) {
     w: Math.floor(((col + 1) * w) / cols) - left,
     h: Math.floor(((row + 1) * h) / rows) - top,
   };
+}
+
+// Repacked sheets retain each frame's native rectangle within its grid cell.
+export function frameRect(s, i) {
+  const cell = cellRect(s, i);
+  return s.frameSizes?.[i] ? { ...cell, ...s.frameSizes[i] } : cell;
 }
 
 export function layout(image, cols, rows, extras = {}) {
@@ -165,7 +175,20 @@ export function analyze(s, manual = null, all = false) {
     }
   }
   s.grid = layout(c, cols, rows, manual || {});
-  const n = s.grid.cols * s.grid.rows;
+  const capacity = s.grid.cols * s.grid.rows;
+  const n = Number.isInteger(manual?.count)
+    ? clamp(manual.count, 1, capacity)
+    : capacity;
+  s.count = n;
+  s.frameSizes = {};
+  for (const [key, size] of Object.entries(manual?.frameSizes || {})) {
+    const i = +key;
+    if (!Number.isInteger(i) || i < 0 || i >= n) continue;
+    const cell = cellRect(s, i);
+    const w = clamp(size.w, 1, cell.w),
+      h = clamp(size.h, 1, cell.h);
+    if (w !== cell.w || h !== cell.h) s.frameSizes[i] = { w, h };
+  }
   s.bounds = new Array(n);
   s.selected = [];
   for (let i = 0; i < n; i++) {
@@ -223,6 +246,106 @@ export function rendered(s, i, w = 0, h = 0) {
   return c;
 }
 
+export function copyAnalyzerFrame(s, index) {
+  if (!Number.isInteger(index) || index < 0 || index >= frameCount(s))
+    throw Error("Choose a frame to copy.");
+  const r = frameRect(s, index);
+  const image = canvas(r.w, r.h);
+  ctx(image).drawImage(s.image, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+  return {
+    image,
+    bounds: structuredClone(s.bounds[index]),
+    offset: structuredClone(s.offsets[index]),
+    box: structuredClone(s.boxes[index]),
+  };
+}
+
+// Build the replacement sheet before publishing it so a failed paste leaves the
+// current image intact, and snapshots can still share their old canvas for undo.
+export function insertAnalyzerFrame(s, after, clip, sectionId = null) {
+  const count = frameCount(s);
+  if (!clip?.image) throw Error("Copy a frame first.");
+  ensureArea(clip.image.width, clip.image.height);
+  if (!Number.isInteger(after) || after < 0 || after >= count)
+    throw Error("Choose the frame to paste after.");
+
+  const at = after + 1;
+  const frames = span(count).map((i) => ({
+    image: s.image,
+    ...frameRect(s, i),
+  }));
+  frames.splice(at, 0, {
+    image: clip.image,
+    x: 0,
+    y: 0,
+    w: clip.image.width,
+    h: clip.image.height,
+  });
+  const cols = Math.max(s.grid.cols, Math.ceil(frames.length / 256));
+  if (cols > 256)
+    throw Error("This sheet already has the maximum number of frames.");
+  const rows = Math.ceil(frames.length / cols);
+  const { mx, my, gx, gy } = s.grid;
+  const w = frames.reduce((max, f) => Math.max(max, f.w), 0);
+  const h = frames.reduce((max, f) => Math.max(max, f.h), 0);
+  const width = 2 * mx + cols * w + (cols - 1) * gx;
+  const height = 2 * my + rows * h + (rows - 1) * gy;
+  ensureArea(width, height);
+  const image = canvas(width, height),
+    x = ctx(image);
+  const frameSizes = {};
+  frames.forEach((f, i) => {
+    const left = mx + (i % cols) * (w + gx);
+    const top = my + Math.floor(i / cols) * (h + gy);
+    x.drawImage(f.image, f.x, f.y, f.w, f.h, left, top, f.w, f.h);
+    if (f.w !== w || f.h !== h) frameSizes[i] = { w: f.w, h: f.h };
+  });
+  // Bounds are frame-local. Repacking copies unscaled pixels, so even a large
+  // sheet only needs its canvas drawn, with no pixel readback or silhouette scan.
+  const bounds = s.bounds.slice();
+  bounds.splice(at, 0, structuredClone(clip.bounds));
+
+  const shift = (i) => (i >= at ? i + 1 : i);
+  const remapSettings = (settings, copied) => {
+    const mapped = Object.fromEntries(
+      Object.entries(settings).map(([i, v]) => [shift(+i), v]),
+    );
+    if (copied) mapped[at] = structuredClone(copied);
+    return mapped;
+  };
+  const remapSequence = (sequence, includePaste) => {
+    const mapped = sequence.map(shift);
+    if (includePaste) {
+      let position = sequence.lastIndexOf(after) + 1;
+      if (!position) {
+        position = sequence.findIndex((i) => i >= at);
+        if (position < 0) position = sequence.length;
+      }
+      mapped.splice(position, 0, at);
+    }
+    return mapped;
+  };
+  Object.assign(s, {
+    image,
+    grid: { ...s.grid, cols, rows },
+    count: frames.length,
+    frameSizes,
+    bounds,
+    active: at,
+    selected: remapSequence(s.selected, true),
+    sections: s.sections.map((sec) => ({
+      ...sec,
+      frames: remapSequence(
+        sec.frames,
+        sec.id === sectionId && sec.frames.includes(after),
+      ),
+    })),
+    offsets: remapSettings(s.offsets, clip.offset),
+    boxes: remapSettings(s.boxes, clip.box),
+  });
+  return at;
+}
+
 export function ensureArea(w, h) {
   if (!w || !h || w > 32767 || h > 32767 || w * h > 40000000)
     throw Error(
@@ -251,7 +374,7 @@ export function packedImages(frames, desiredCols = 0) {
       Math.floor(i / cols) * h + Math.floor((h - f.height) / 2),
     ),
   );
-  return { image: c, cols, rows, w, h };
+  return { image: c, cols, rows, w, h, count: frames.length };
 }
 
 export async function readImage(blob) {
@@ -294,6 +417,8 @@ export function config(s) {
     name,
     original,
     grid,
+    count: frameCount(s),
+    ...(Object.keys(s.frameSizes).length ? { frameSizes: s.frameSizes } : {}),
     selected,
     active,
     autoAxis,
@@ -313,11 +438,13 @@ export function config(s) {
 }
 
 export function applyConfig(s, c) {
-  analyze(s, c.grid, true);
-  const n = s.grid.cols * s.grid.rows,
+  analyze(s, { ...c.grid, count: c.count, frameSizes: c.frameSizes }, true);
+  const n = frameCount(s),
     valid = (i) => Number.isInteger(i) && i >= 0 && i < n;
   Object.assign(s, c, {
     grid: s.grid,
+    count: n,
+    frameSizes: s.frameSizes,
     selected: c.selected.filter(valid),
     sections: c.sections
       .map((a) => ({ ...a, frames: a.frames.filter(valid) }))
@@ -378,6 +505,46 @@ function projectPoint(p = {}) {
   return { x: projectNumber(p.x ?? 0), y: projectNumber(p.y ?? 0) };
 }
 
+// Older Studio handoffs stored their source frames but no logical grid length.
+// Recover the original count only for an untouched, unused tail in that layout.
+function recoverStudioFrameCount(s) {
+  const { cols, rows, mx, my, gx, gy } = s.grid;
+  const frames = s.studioFrames;
+  const n = frames.length;
+  if (
+    n >= frameCount(s) ||
+    Math.ceil(n / cols) !== rows ||
+    mx ||
+    my ||
+    gx ||
+    gy
+  )
+    return;
+  const width = frames.reduce((m, f) => Math.max(m, f.width), 0);
+  const height = frames.reduce((m, f) => Math.max(m, f.height), 0);
+  if (s.image.width !== cols * width || s.image.height !== rows * height)
+    return;
+  if (
+    s.active >= n ||
+    s.selected.some((i) => i >= n) ||
+    s.sections.some((sec) => sec.frames.some((i) => i >= n)) ||
+    Object.keys(s.boxes).some((i) => +i >= n) ||
+    Object.keys(s.offsets).some((i) => +i >= n)
+  )
+    return;
+  const x = (n % cols) * width;
+  const tail = ctx(s.image).getImageData(
+    x,
+    (rows - 1) * height,
+    s.image.width - x,
+    height,
+  );
+  for (let alpha = 3; alpha < tail.data.length; alpha += 4)
+    if (tail.data[alpha]) return;
+  s.count = n;
+  s.bounds.length = n;
+}
+
 function prepareProjectSheet(entry) {
   const image = projectImage(entry?.image);
   const c = projectRecord(entry.config);
@@ -388,8 +555,27 @@ function prepareProjectSheet(entry) {
       grid[k] === (g[k] ?? 0),
       "The sheet grid does not fit its image.",
     );
-  const count = grid.cols * grid.rows;
-  const s = makeSheet(image, projectText(c.name), grid);
+  const capacity = grid.cols * grid.rows;
+  const count = projectNumber(c.count ?? capacity, 1, capacity, true);
+  const frameSizes = {};
+  for (const [key, size] of Object.entries(projectRecord(c.frameSizes ?? {}))) {
+    const i = projectNumber(+key, 0, count - 1, true);
+    projectCheck(
+      String(i) === key,
+      "A native frame size has an invalid index.",
+    );
+    projectRecord(size);
+    const cell = cellRect({ grid, image }, i);
+    frameSizes[i] = {
+      w: projectNumber(size.w, 1, cell.w, true),
+      h: projectNumber(size.h, 1, cell.h, true),
+    };
+  }
+  const s = makeSheet(image, projectText(c.name), {
+    ...grid,
+    count,
+    frameSizes,
+  });
   s.original = projectText(c.original ?? s.name);
   s.active = projectNumber(c.active ?? 0, 0, count - 1, true);
   s.selected = [...new Set(projectIndices(c.selected, count))];
@@ -473,6 +659,7 @@ function prepareProjectSheet(entry) {
     );
     s.studioName = projectText(link.name);
     s.studioFrames = link.frames.map(projectImage);
+    if (c.count == null) recoverStudioFrameCount(s);
   }
   return s;
 }
@@ -514,7 +701,7 @@ export function prepareAnalyzerProject(raw) {
       ? clamp(
           projectNumber(v.lastRange ?? active.active, 0, Infinity, true),
           0,
-          active.grid.cols * active.grid.rows - 1,
+          frameCount(active) - 1,
         )
       : 0,
     zoom,
@@ -522,6 +709,7 @@ export function prepareAnalyzerProject(raw) {
     previewPan: projectPoint(v.previewPan),
     combatPan: projectPoint(v.combatPan),
     scroll: projectPoint(v.scroll),
+    scrollOrigin: projectPoint(v.scrollOrigin),
     stagePos: projectNumber(v.stagePos ?? 0.5, 0.06, 0.94),
     stageTop: projectNumber(v.stageTop ?? 0.7, 0.25, 0.89),
     face: projectOption(v.face ?? 1, [-1, 1]),

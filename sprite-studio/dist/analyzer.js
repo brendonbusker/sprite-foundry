@@ -14,7 +14,10 @@ import {
   sorted,
   canvas,
   ctx,
+  frameCount,
   frameRect,
+  copyAnalyzerFrame,
+  insertAnalyzerFrame,
   analyze,
   makeSheet,
   rendered,
@@ -87,6 +90,8 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     multi = new Set(),
     keys = new Set();
   let current = null,
+    copiedFrame = null,
+    choosingPasteTarget = false,
     sectionId = null,
     tab = "animation",
     filesTab = "files",
@@ -101,7 +106,8 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     setNameLoading = 0,
     projectRevision = 0,
     pendingScroll = null,
-    scrollPosition = { x: 0, y: 0 };
+    scrollPosition = { x: 0, y: 0 },
+    scrollOrigin = { x: 0, y: 0 };
   let zoom = "fit",
     combatZoom = 1,
     alignmentAxis = "both",
@@ -135,11 +141,27 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   function snapshotSheet(s, label = "Edit") {
     return { config: config(s), image: s.image, sectionId, label };
   }
-  function recordHistory(s, label = "Edit") {
+  function pushHistory(stack, entry) {
+    stack.push(entry);
+    if (stack.length > 32) stack.shift();
+    // Most settings share a canvas. Pastes can each retain an entire new sheet.
+    const images = new Set();
+    let bytes = 0;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const image = stack[i].image;
+      if (images.has(image)) continue;
+      images.add(image);
+      bytes += image.width * image.height * 4;
+      if (bytes > 192 * 1024 * 1024 && i < stack.length - 1) {
+        stack.splice(0, i + 1);
+        break;
+      }
+    }
+  }
+  function recordHistory(s, label = "Edit", entry) {
     if (!s) return;
     const h = sheetHistory(s);
-    h.undo.push(snapshotSheet(s, label));
-    if (h.undo.length > 32) h.undo.shift();
+    pushHistory(h.undo, entry ?? snapshotSheet(s, label));
     h.redo.length = 0;
     syncHistoryButtons();
   }
@@ -172,9 +194,9 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     const to = forward ? h.undo : h.redo;
     if (!from.length) return;
     const entry = from.pop();
-    to.push(snapshotSheet(s, entry.label));
-    if (to.length > 32) to.shift();
+    pushHistory(to, snapshotSheet(s, entry.label));
     play = false;
+    choosingPasteTarget = false;
     s.image = entry.image;
     applyConfig(s, entry.config);
     sectionId =
@@ -199,11 +221,14 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   } catch {}
   const defaultPanels = { leftWidth, rightWidth };
   function useSheet(s) {
+    if (s !== current) copiedFrame = null;
+    choosingPasteTarget = false;
     current = s;
     alignmentAxis = s?.autoAxis || "both";
     lastRange = s?.active ?? 0;
     pendingScroll = null;
     scrollPosition = { x: 0, y: 0 };
+    scrollOrigin = { x: 0, y: 0 };
     lastCellClick = { i: -1, at: 0 };
     sectionId = null;
     play = false;
@@ -323,7 +348,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     const button = $('[data-a="toPixel"]');
     if (!button) return;
     const ids = sequence();
-    const total = current.grid.cols * current.grid.rows;
+    const total = frameCount(current);
     const isSection = !!section();
     const hasChoice =
       ids.length > 0 &&
@@ -416,9 +441,12 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     ${
       tab === "animation"
         ? `<div class="an-toolbar">${button("detect", "Auto-detect", "scan")}<div class="an-grid-inputs">${input("Cols", "cols", s.grid.cols, "number", 'min="1" max="256"')}${input("Rows", "rows", s.grid.rows, "number", 'min="1" max="256"')}${button("grid", "Apply")}</div>${tiny("gridopts", "Margins and spacing", "sliders")}</div>
-    <div class="an-sheet-stage" tabindex="0" role="group" aria-label="Sprite sheet. Use the arrow keys to move between cells, and Space or Enter to select a frame."><canvas class="an-sheet-canvas" aria-label="Frame selection grid"></canvas></div>
-    <div class="an-readout"><span data-selected></span><div class="an-row">${tiny("zoomout", "Zoom out", "minus")}<button data-a="fit" title="Fit sheet">Fit</button>${tiny("zoomin", "Zoom in", "plus")}<button data-a="width" title="Fit width">Width</button><button data-a="actual" title="Actual size">1:1</button></div></div>
-    <div class="an-select-tools">${button("all", "Select all")}${button("none", "Clear selection")}${button("section", "Add section", "plus")}</div>`
+    <div class="an-sheet-stage" tabindex="0" role="group" aria-label="Sprite sheet. Drag to pan. Click to toggle a frame or use the arrow keys and Space or Enter. Shift-click selects a range. Control or Command-drag paints a selection." title="Drag to pan · Click to toggle · Shift-click for a range · Ctrl/⌘-drag to paint selection · Scroll to zoom"><div class="an-sheet-plane"><canvas class="an-sheet-canvas" aria-label="Frame selection grid"></canvas></div></div>
+    <div class="an-readout"><span data-selected></span><div class="an-row">${tiny("zoomout", "Zoom out", "minus")}<button data-a="fit" title="Fit and recenter sheet">Fit</button>${tiny("zoomin", "Zoom in", "plus")}<button data-a="width" title="Fit width">Width</button><button data-a="actual" title="Actual size">1:1</button></div></div>
+    <div class="an-select-tools"><div class="an-wrap">${button("all", "Select all")}${button("none", "Clear selection")}${button("section", "Add section", "plus")}</div><div class="an-wrap">
+      <button class="an-btn" data-a="copy-frame" title="Copy the current frame (Ctrl/Cmd+C)">Copy frame</button>
+      <button class="an-btn" data-a="paste-frame" title="Insert the copied frame after the current frame (Ctrl/Cmd+V)" ${copiedFrame ? "" : "disabled"}>Paste after</button>
+      <button class="an-btn" data-a="finish-paste" title="Return to frame selection (Esc)" ${choosingPasteTarget ? "" : "hidden"}>Done pasting</button></div></div>`
         : tab === "combat"
           ? `<div class="an-toolbar"><b>Frame hitboxes</b><span class="an-filler"></span>${tiny("combatout", "Zoom out", "minus")}<button class="an-btn" data-a="combatfit">${Math.round(combatZoom * 100)}%</button>${tiny("combatin", "Zoom in", "plus")}</div>
     <div class="an-combat-stage" tabindex="0"><canvas class="an-combat-canvas" aria-label="Draw, move or resize a hitbox"></canvas></div>
@@ -692,7 +720,8 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     const c = $(".an-sheet-canvas"),
       s = current;
     if (!c || !s) return;
-    const st = c.parentElement,
+    const plane = c.parentElement,
+      st = plane.parentElement,
       available = Math.max(90, st.clientWidth - 38),
       ah = Math.max(150, st.clientHeight - 38);
     const fit = Math.min(available / s.image.width, ah / s.image.height),
@@ -713,10 +742,22 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     c.style.width = w + "px";
     c.style.height = h + "px";
     c.dataset.scale = scale;
-    if (pendingScroll && st.clientWidth) {
-      st.scrollLeft = pendingScroll.x;
-      st.scrollTop = pendingScroll.y;
-      pendingScroll = null;
+    if (st.clientWidth) {
+      // Leave room to drag a fitted sheet in either direction. Store the
+      // origin alongside native scroll coordinates so older saves and
+      // differently sized windows keep their camera position.
+      const ox = Math.floor(st.clientWidth / 2),
+        oy = Math.floor(st.clientHeight / 2);
+      plane.style.width = Math.max(st.clientWidth, w + 24) + 2 * ox + "px";
+      plane.style.height = Math.max(st.clientHeight, h + 24) + 2 * oy + "px";
+      if (pendingScroll || ox !== scrollOrigin.x || oy !== scrollOrigin.y) {
+        const p = pendingScroll ?? scrollPosition;
+        st.scrollLeft = p.x + ox - scrollOrigin.x;
+        st.scrollTop = p.y + oy - scrollOrigin.y;
+        scrollOrigin = { x: ox, y: oy };
+        pendingScroll = null;
+        rememberSheetScroll(st);
+      }
     }
     const x = ctx(c);
     x.setTransform(1, 0, 0, 1, 0, 0);
@@ -724,7 +765,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     x.drawImage(s.image, 0, 0, cw, ch);
     x.setTransform(cw / s.image.width, 0, 0, ch / s.image.height, 0, 0);
     const selected = new Set(s.selected),
-      n = s.grid.cols * s.grid.rows,
+      n = frameCount(s),
       tags = new Map();
     s.sections.forEach((sec) =>
       sec.frames.forEach((i) =>
@@ -941,7 +982,12 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     const ids = sequence(),
       pos = sequencePosition(ids);
     $("[data-frameinfo]").textContent =
-      "Frame " + (s.active + 1) + " / " + s.grid.cols * s.grid.rows;
+      "Frame " + (s.active + 1) + " / " + frameCount(s);
+    if (copiedFrame) {
+      const paste = $('[data-a="paste-frame"]');
+      const label = "Paste after frame " + (s.active + 1);
+      if (paste && paste.textContent !== label) paste.textContent = label;
+    }
     $v("scrub").max = Math.max(0, ids.length - 1);
     $v("scrub").value = Math.max(0, pos);
     $v("scrub").disabled = !ids.length;
@@ -1100,7 +1146,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   }
   function activeFrame(i) {
     if (!current) return;
-    current.active = clamp(i, 0, current.grid.cols * current.grid.rows - 1);
+    current.active = clamp(i, 0, frameCount(current) - 1);
     play = false;
     refreshPreview();
     drawSheet();
@@ -1141,8 +1187,9 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     const col = Math.ceil(((Math.floor(x) - g.mx + 1) * g.cols) / width) - 1,
       row = Math.ceil(((Math.floor(y) - g.my + 1) * g.rows) / height) - 1;
     if (col < 0 || col >= g.cols || row < 0 || row >= g.rows) return -1;
-    const i = col + row * g.cols,
-      fr = frameRect(s, i);
+    const i = col + row * g.cols;
+    if (i >= frameCount(s)) return -1;
+    const fr = frameRect(s, i);
     return x >= fr.x && y >= fr.y && x < fr.x + fr.w && y < fr.y + fr.h
       ? i
       : -1;
@@ -1161,7 +1208,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   function zoomSheet(f, e) {
     const c = $(".an-sheet-canvas");
     if (!c) return;
-    const st = c.parentElement,
+    const st = c.closest(".an-sheet-stage"),
       r = c.getBoundingClientRect(),
       v = st.getBoundingClientRect(),
       px = e?.clientX ?? v.left + v.width / 2,
@@ -1476,10 +1523,10 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
           newName = target.name;
         if (
           c.grid.cols !== g.cols &&
-          c.grid.cols * c.grid.rows === g.cols * g.rows
+          frameCount(c) === frameCount(target)
         ) {
           const p = packedImages(
-            span(g.cols * g.rows).map((i) => {
+            span(frameCount(target)).map((i) => {
               const r = frameRect(target, i),
                 f = canvas(r.w, r.h);
               ctx(f).drawImage(
@@ -1549,7 +1596,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       refreshPreview();
     } else if (key === "start" || key === "end") {
       for (const sh of groups()) {
-        const n = sh.grid.cols * sh.grid.rows,
+        const n = frameCount(sh),
           a = clamp(Math.round(num($v("start").value, 1)) - 1, 0, n - 1),
           b = clamp(Math.round(num($v("end").value, n)) - 1, 0, n - 1);
         sh.selected = span(Math.abs(b - a) + 1).map((i) => Math.min(a, b) + i);
@@ -1616,7 +1663,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   }
   async function action(a) {
     const s = current,
-      n = s ? s.grid.cols * s.grid.rows : 0;
+      n = s ? frameCount(s) : 0;
     switch (a) {
       case "upload":
         $("[data-input]").click();
@@ -1689,6 +1736,34 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     }
     if (!s) return;
     switch (a) {
+      case "copy-frame":
+        copiedFrame = copyAnalyzerFrame(s, s.active);
+        setPlay(false);
+        choosingPasteTarget = true;
+        $('[data-a="paste-frame"]').disabled = false;
+        $('[data-a="finish-paste"]').hidden = false;
+        note("Copied frame " + (s.active + 1) + ". Choose a destination frame, then Paste after.");
+        break;
+      case "paste-frame": {
+        if (!copiedFrame) break;
+        const history = snapshotSheet(s, "Paste frame");
+        const destinationInSection = section()?.frames.includes(s.active);
+        const inserted = insertAnalyzerFrame(s, s.active, copiedFrame, sectionId);
+        recordHistory(s, "Paste frame", history);
+        if (undoSnap?.id === s.id) undoSnap = null;
+        if (!destinationInSection) sectionId = null;
+        lastRange = inserted;
+        playPos = Math.max(0, sequence().indexOf(inserted));
+        play = false;
+        render();
+        note("Inserted frame " + (inserted + 1) + " of " + frameCount(s) + ".");
+        break;
+      }
+      case "finish-paste":
+        choosingPasteTarget = false;
+        $(".an-sheet-stage")?.focus({ preventScroll: true });
+        $('[data-a="finish-paste"]').hidden = true;
+        break;
       case "undo":
         travelHistory(false);
         break;
@@ -1807,6 +1882,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       case "width":
       case "actual":
         zoom = a === "actual" ? 1 : a;
+        pendingScroll = { ...scrollOrigin };
         drawSheet();
         break;
       case "zoomin":
@@ -2052,7 +2128,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         const selection = sequence();
         const whole =
           a === "toPixelAll" || (a === "toPixel" && !selection.length);
-        const ids = whole ? span(s.grid.cols * s.grid.rows) : selection;
+        const ids = whole ? span(n) : selection;
         if (!ids.length) throw Error("Select frames to edit.");
         const activeSection = whole ? null : section();
         const clip = {
@@ -2207,6 +2283,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
           return;
         }
         tab = d.tab;
+        choosingPasteTarget = false;
         keys.clear();
         play = false;
         if (tab === "combat") {
@@ -2257,9 +2334,34 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       sectionModal();
     }
   });
+  function tapSheetCell(i) {
+    const s = current;
+    lastRange = i;
+    if (choosingPasteTarget) {
+      lastCellClick.i = -1;
+      activeFrame(i);
+      return;
+    }
+    const now = performance.now(),
+      total = frameCount(s);
+    if (lastCellClick.i === i && now - lastCellClick.at < 340) {
+      lastCellClick.i = -1;
+      recordHistory(s, "Toggle all frames");
+      setSelection(s.selected.length === total ? [] : span(total), i);
+      return;
+    }
+    lastCellClick = { i, at: now };
+    const items = new Set(s.selected);
+    recordHistory(s, "Frame selection");
+    items.has(i) ? items.delete(i) : items.add(i);
+    setSelection([...items], i);
+  }
   root.addEventListener("pointerdown", (e) => {
     if (pan || editPointer !== null || !e.isPrimary) return;
-    if (!e.target.matches(".an-sheet-canvas") || e.button !== 0 || e.shiftKey)
+    if (
+      !e.target.matches(".an-sheet-canvas") || e.button !== 0 ||
+      e.shiftKey || e.ctrlKey || e.metaKey || e.altKey
+    )
       lastCellClick = { i: -1, at: 0 };
     if (play && e.target.closest("[data-hitbox-inspector]")) setPlay(false);
     const transport = e.target.closest('[data-a="play"]');
@@ -2277,13 +2379,49 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       };
       return;
     }
+    const sheetStage = e.target.closest(".an-sheet-plane")?.parentElement;
+    const alternatePan = e.button === 1 || (e.altKey && e.button === 0);
+    if (current && sheetStage && (e.button === 0 || alternatePan)) {
+      e.preventDefault();
+      sheetStage.focus({ preventScroll: true });
+      const i = sheetCell(e);
+      if (alternatePan || !(e.ctrlKey || e.metaKey || e.shiftKey)) {
+        root.setPointerCapture(e.pointerId);
+        pan = {
+          pointerId: e.pointerId,
+          element: sheetStage,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          left: sheetStage.scrollLeft,
+          top: sheetStage.scrollTop,
+          cell: alternatePan ? -1 : i,
+          moved: false,
+        };
+      } else if (i >= 0) {
+        editPointer = e.pointerId;
+        root.setPointerCapture(e.pointerId);
+        const items = new Set(current.selected);
+        recordHistory(current, "Frame selection");
+        if (e.shiftKey) {
+          const anchor = clamp(lastRange, 0, frameCount(current) - 1);
+          for (let j = Math.min(anchor, i); j <= Math.max(anchor, i); j++)
+            items.add(j);
+        } else {
+          const add = !items.has(i);
+          add ? items.add(i) : items.delete(i);
+          painting = { add, last: i };
+        }
+        setSelection([...items], i);
+        lastRange = i;
+      }
+      return;
+    }
     const c = e.target.closest("canvas");
     if (!c || !current) return;
     const preview = c.matches(".an-preview canvas");
-    const alternatePan = e.button === 1 || (e.altKey && e.button === 0);
     if (
       (preview && (e.button === 0 || e.button === 1)) ||
-      (alternatePan && c.matches(".an-sheet-canvas,.an-combat-canvas"))
+      (alternatePan && c.matches(".an-combat-canvas"))
     ) {
       e.preventDefault();
       root.setPointerCapture(e.pointerId);
@@ -2297,51 +2435,11 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         clientY: e.clientY,
         x: camera.x,
         y: camera.y,
-        left: c.parentElement.scrollLeft,
-        top: c.parentElement.scrollTop,
       };
       root.classList.toggle("an-preview-panning", preview);
       return;
     }
     if (e.button !== 0) return;
-    if (c.matches(".an-sheet-canvas")) {
-      const i = sheetCell(e);
-      if (i < 0) return;
-      e.preventDefault();
-      c.parentElement.focus({ preventScroll: true });
-      editPointer = e.pointerId;
-      root.setPointerCapture(e.pointerId);
-      const s = current,
-        items = new Set(s.selected),
-        ts = performance.now();
-      if (!e.shiftKey && lastCellClick.i === i && ts - lastCellClick.at < 340) {
-        lastCellClick.i = -1;
-        recordHistory(s, "Toggle all frames");
-        setSelection(
-          s.selected.length === s.grid.cols * s.grid.rows
-            ? []
-            : span(s.grid.cols * s.grid.rows),
-          i,
-        );
-        return;
-      }
-      if (!e.shiftKey) lastCellClick = { i, at: ts };
-      recordHistory(s, "Frame selection");
-      if (e.shiftKey) {
-        const anchor = clamp(lastRange, 0, s.grid.cols * s.grid.rows - 1),
-          from = Math.min(anchor, i),
-          to = Math.max(anchor, i);
-        for (let j = from; j <= to; j++) items.add(j);
-        setSelection([...items], i);
-      } else {
-        const add = !items.has(i);
-        add ? items.add(i) : items.delete(i);
-        painting = { add, last: i };
-        setSelection([...items], i);
-      }
-      lastRange = i;
-      return;
-    }
     if (
       c.matches(".an-combat-canvas") &&
       sectionsFrames().includes(current.active)
@@ -2387,10 +2485,14 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       if (e.pointerId !== pan.pointerId) return;
       const dx = e.clientX - pan.clientX,
         dy = e.clientY - pan.clientY;
-      if (pan.element.matches(".an-sheet-canvas")) {
-        pan.element.parentElement.scrollLeft = pan.left - dx;
-        pan.element.parentElement.scrollTop = pan.top - dy;
-        rememberSheetScroll(pan.element.parentElement);
+      if (pan.element.matches(".an-sheet-stage")) {
+        if (!pan.moved && Math.hypot(dx, dy) < 5) return;
+        pan.moved = true;
+        lastCellClick.i = -1;
+        root.classList.add("an-sheet-panning");
+        pan.element.scrollLeft = pan.left - dx;
+        pan.element.scrollTop = pan.top - dy;
+        rememberSheetScroll(pan.element);
       } else {
         // Canvas painting already applies the device-pixel ratio.
         // Keep camera offsets and pointer deltas in viewport CSS pixels.
@@ -2458,10 +2560,18 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   });
   function releasePan(e) {
     if (!pan || e.pointerId !== pan.pointerId) return;
+    const gesture = pan;
     pan = null;
-    root.classList.remove("an-preview-panning");
+    root.classList.remove("an-preview-panning", "an-sheet-panning");
     if (root.hasPointerCapture(e.pointerId))
       root.releasePointerCapture(e.pointerId);
+    if (
+      e.type === "pointerup" && gesture.cell >= 0 && !gesture.moved &&
+      gesture.element.isConnected &&
+      Math.hypot(e.clientX - gesture.clientX, e.clientY - gesture.clientY) < 5 &&
+      sheetCell(e) === gesture.cell
+    )
+      tapSheetCell(gesture.cell);
   }
   function release(e) {
     if (pan && e.pointerId !== pan.pointerId) return;
@@ -2523,11 +2633,24 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
   root.addEventListener("keydown", (e) => {
     if (
       !current ||
-      e.target.matches("input,select,textarea") ||
+      e.target.closest("input,select,textarea,[contenteditable]") ||
       e.target.closest("dialog")
     )
       return;
     const k = e.key.toLowerCase();
+    if (k === "escape" && choosingPasteTarget) {
+      action("finish-paste");
+      return;
+    }
+    if (
+      tab === "animation" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey &&
+      (k === "v" ? copiedFrame : k === "c" && !window.getSelection()?.toString()) &&
+      e.target.closest(".an-main,.an-film,.an-preview,.an-preview-bar")
+    ) {
+      e.preventDefault();
+      if (!e.repeat) action(k === "c" ? "copy-frame" : "paste-frame").catch((err) => note(err.message));
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && (k === "z" || k === "y")) {
       e.preventDefault();
       travelHistory(k === "y" || e.shiftKey);
@@ -2642,6 +2765,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         previewPan: { ...previewPan },
         combatPan: { ...combatPan },
         scroll: pendingScroll ? { ...pendingScroll } : { ...scrollPosition },
+        scrollOrigin: { ...scrollOrigin },
         stagePos,
         stageTop,
         face,
@@ -2672,7 +2796,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     pan = painting = rectDrag = resizeDrag = editPointer = null;
     if (pointer != null && root.hasPointerCapture(pointer))
       root.releasePointerCapture(pointer);
-    root.classList.remove("an-preview-panning", "an-drag");
+    root.classList.remove("an-preview-panning", "an-sheet-panning", "an-drag");
     root.querySelector("dialog[open]")?.close();
     saveBusy = false;
     savedName = copyName = "";
@@ -2706,6 +2830,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     combatPan = { ...v.combatPan };
     pendingScroll = { ...v.scroll };
     scrollPosition = { ...v.scroll };
+    scrollOrigin = { ...v.scrollOrigin };
     alignmentAxis = v.axis;
     playPos = clamp(v.playPos, 0, Math.max(0, sequence().length - 1));
     jumpAt = 0;

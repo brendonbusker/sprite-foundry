@@ -498,20 +498,21 @@
 }
 .an-sheet-stage {
   height: clamp(280px, 42vh, 540px);
-  overflow: auto;
-  display: flex;
-  align-items: safe center;
-  justify-content: safe center;
-  padding: 12px;
+  overflow: scroll;
+  overflow-anchor: none;
   position: relative;
-  touch-action: pan-x pan-y;
+  scrollbar-width: thin;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+.an-sheet-plane {
+  display: grid;
+  place-items: center;
 }
 .an-sheet-canvas {
   display: block;
-  flex: none;
   image-rendering: pixelated;
-  touch-action: none;
-  cursor: crosshair;
 }
 .an-readout {
   padding: 6px 12px;
@@ -536,6 +537,12 @@
 }
 .an-select-tools .an-btn {
   min-height: 28px;
+}
+.an-select-tools {
+  justify-content: space-between;
+}
+.an-select-tools .an-wrap {
+  gap: 6px;
 }
 .an-film {
   padding: 13px 15px;
@@ -607,7 +614,9 @@
   cursor: grab;
 }
 .analyzer.an-preview-panning,
-.an-preview-panning .an-preview canvas {
+.an-preview-panning .an-preview canvas,
+.analyzer.an-sheet-panning,
+.an-sheet-panning .an-sheet-stage {
   cursor: grabbing;
 }
 .an-preview {
