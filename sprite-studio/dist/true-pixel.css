@@ -151,6 +151,32 @@
   accent-color: var(--accent, #7352df);
   margin: 0;
 }
+.tp-scrubbers {
+  display: grid;
+  gap: 6px;
+}
+.tp-resolution {
+  gap: 0;
+}
+.tp-resolution-value,
+.tp-scale-dim {
+  color: var(--tp-dim);
+  font: 400 0.74rem/1.4 var(--mono, monospace);
+}
+.tp-resolution-value {
+  color: var(--tp-accent);
+  white-space: nowrap;
+}
+.tp-field.tp-resolution input[type="range"] {
+  width: 100%;
+  height: 34px;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.tp-resolution-home:empty,
+.tp-mobile-resolution:empty {
+  display: none;
+}
 .tp-field :disabled {
   opacity: 0.48;
 }
@@ -235,8 +261,24 @@
 }
 .tp-chips .tp-btn {
   padding: 4px 6px;
-  min-height: 25px;
+  min-height: 30px;
+  min-width: 30px;
   font: 500 0.75rem var(--mono, monospace);
+}
+.tp-root .tp-chips .tp-btn[aria-pressed="true"] {
+  color: #5a3bad;
+  border-color: #aa93db;
+  background: #f0eafa;
+  font-weight: 700;
+}
+@media (pointer: coarse) {
+  .tp-field.tp-resolution input[type="range"],
+  .tp-root .tp-chips .tp-btn {
+    min-height: 44px;
+  }
+  .tp-root .tp-chips .tp-btn {
+    min-width: 40px;
+  }
 }
 .tp-swatches {
   gap: 2px;
@@ -256,7 +298,16 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   border-bottom: 1px solid var(--tp-border);
-  touch-action: pan-y;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+.tp-split:focus-visible {
+  outline: 2px solid var(--tp-accent);
+  outline-offset: -2px;
+}
+.tp-split.tp-panning {
+  cursor: grabbing;
 }
 .tp-cell {
   min-width: 0;
@@ -277,20 +328,13 @@
 }
 .tp-stage canvas {
   position: absolute;
-  width: auto;
-  height: auto;
-  max-width: 78%;
-  max-height: 76%;
-  min-width: 0;
-  min-height: 0;
-  aspect-ratio: var(--tp-ratio, 1);
-  object-fit: contain;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
   image-rendering: pixelated;
   z-index: 1;
-}
-.tp-stage canvas:not([width="1"]) {
-  width: min(75%, calc(204px * var(--tp-ratio, 1)));
-  height: auto;
 }
 .tp-overlay,
 .tp-dim {
@@ -525,6 +569,10 @@
   }
 }
 @media (max-width: 740px) {
+  .tp-mobile-resolution:not(:empty) {
+    padding: 12px 15px 3px;
+    border-bottom: 1px solid var(--tp-border);
+  }
   .tp-layout {
     grid-template-columns: minmax(0, 1fr);
   }

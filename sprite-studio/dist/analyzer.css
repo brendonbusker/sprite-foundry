@@ -552,6 +552,25 @@
 }
 .an-pane-heading {
   margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.an-preview-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.analyzer .an-reset-view {
+  min-height: 28px;
+  padding: 3px 6px;
+  font-size: 0.75rem;
+}
+.an-preview canvas {
+  cursor: grab;
+}
+.analyzer.an-preview-panning,
+.an-preview-panning .an-preview canvas {
+  cursor: grabbing;
 }
 .an-preview {
   border-radius: 8px;
@@ -606,6 +625,27 @@
 }
 .an-fold[open] summary {
   margin-bottom: 8px;
+}
+.an-transfer {
+  display: grid;
+  gap: 3px;
+  margin: 2px 0 12px;
+}
+.analyzer .an-pixel-handoff {
+  width: 100%;
+  min-height: 36px;
+  color: var(--a-purple);
+  border-color: #d8cdf0;
+  background: #f6f2fd;
+  white-space: normal;
+}
+.analyzer .an-whole-sheet {
+  justify-self: center;
+  min-height: 28px;
+  border: 0;
+  color: var(--a-muted);
+  background: transparent;
+  font-size: 0.78rem;
 }
 .an-check {
   display: inline-flex;

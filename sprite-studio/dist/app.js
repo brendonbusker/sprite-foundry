@@ -228,7 +228,7 @@ const studio = {
   openGeneration,
   openAnalyzer: (clips) =>
     switchTool("analyzer", Array.isArray(clips) ? clips : true),
-  openTruePixel: () => switchTool("pixel", true),
+  openTruePixel: (clip) => switchTool("pixel", clip ?? true),
 };
 function labelName(name) {
   return (
@@ -893,18 +893,22 @@ async function switchTool(tool, transfer = false) {
     else if (existing && transfer) await analyzer.importStudio();
   } else if (tool === "pixel") {
     const existing = !!truePixelMount;
+    const clip = transfer?.frames?.length ? transfer : null;
     if (!existing)
       truePixelMount = import("./true-pixel.js")
         .then(({ mountTruePixel }) =>
-          mountTruePixel($("true-pixel-page"), studio),
+          mountTruePixel($("true-pixel-page"), studio, clip),
         )
         .catch((e) => {
           truePixelMount = null;
           throw e;
         });
     truePixel = await truePixelMount;
-    if (existing && transfer) await truePixel?.importStudio?.();
-    else if (existing) truePixel?.refresh?.();
+    if (existing) {
+      if (clip) truePixel.importClip(clip);
+      else if (transfer) truePixel.importStudio();
+      else truePixel.refresh();
+    }
   } else requestAnimationFrame(draw);
 }
 let sceneX = 0,

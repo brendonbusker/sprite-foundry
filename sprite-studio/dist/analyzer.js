@@ -651,6 +651,7 @@ export function mountAnalyzer(root, studio) {
     play = false,
     playAt = 0,
     playPos = 0,
+    pressedTransport = null,
     raf = 0,
     sets = [],
     savedName = "",
@@ -661,7 +662,8 @@ export function mountAnalyzer(root, studio) {
     pan = null,
     painting = null,
     rectDrag = null,
-    previewZoomPan = { x: 0, y: 0 },
+    previewPan = { x: 0, y: 0 },
+    combatPan = { x: 0, y: 0 },
     stagePos = 0.5,
     jumpAt = 0,
     face = 1,
@@ -691,7 +693,8 @@ export function mountAnalyzer(root, studio) {
     playPos = 0;
     zoom = "fit";
     combatZoom = 1;
-    previewZoomPan = { x: 0, y: 0 };
+    previewPan = { x: 0, y: 0 };
+    combatPan = { x: 0, y: 0 };
   }
   function collectClips(clips) {
     const incoming = [];
@@ -786,13 +789,66 @@ export function mountAnalyzer(root, studio) {
       ids.push(...ids.slice(1, -1).reverse());
     return ids;
   }
+  function updatePixelHandoff() {
+    const button = $('[data-a="toPixel"]');
+    if (!button) return;
+    const ids = sequence();
+    const total = current.grid.cols * current.grid.rows;
+    const isSection = !!section();
+    const hasChoice =
+      ids.length > 0 &&
+      (isSection || ids.length !== total || ids.some((id, i) => id !== i));
+    button.querySelector("span").textContent = hasChoice
+      ? isSection
+        ? "Open section in True Pixel"
+        : "Open selection in True Pixel"
+      : "Open in True Pixel";
+    button.title = hasChoice
+      ? "Send " +
+        ids.length +
+        " frames in preview order with their alignment and timing"
+      : "Send the whole sheet to True Pixel as animation frames";
+    const whole = $('[data-a="toPixelAll"]');
+    whole.hidden = !hasChoice;
+    whole.textContent =
+      "Open whole sheet (" +
+      total +
+      " " +
+      (total === 1 ? "frame" : "frames") +
+      ")";
+  }
   function setPlay(on) {
     if (!current) return;
     const ids = sequence();
     play = !!on && ids.length > 0;
-    playPos = Math.max(0, ids.indexOf(current.active));
-    playAt = performance.now();
+    if (play) {
+      playPos = Math.max(0, sequencePosition(ids));
+      const loop = section()?.loop ?? current.mode !== "once";
+      if (!loop && playPos === ids.length - 1) playPos = 0;
+      current.active = ids[playPos];
+      playAt = performance.now();
+      drawSheet();
+      drawCombat();
+    }
     refreshPreview();
+    tickNeeded();
+  }
+  function sequencePosition(ids) {
+    return ids[playPos] === current.active
+      ? playPos
+      : ids.indexOf(current.active);
+  }
+  function stepPreview(direction) {
+    const ids = sequence();
+    if (!ids.length) return;
+    const position = sequencePosition(ids);
+    playPos =
+      position < 0
+        ? direction < 0
+          ? ids.length - 1
+          : 0
+        : (position + direction + ids.length) % ids.length;
+    activeFrame(ids[playPos]);
   }
   function viewHeader() {
     return `<div class="an-heading"><div><h1>Sprite Analyzer</h1><p>Inspect sheets, tune animations, and map frame hitboxes.</p></div><div class="an-row">${button("studio", "Use studio frames", "layers")}${button("upload", "Import sheets", "upload", "an-primary")}</div></div>`;
@@ -852,10 +908,11 @@ export function mountAnalyzer(root, studio) {
     </div>${tab === "animation" ? `<div class="an-card an-film"><div class="an-film-title">${panelTitle("layers", "Frame sequence")}<small>${r.w} × ${r.h} px per frame</small></div><div class="an-filmstrip"></div></div>` : ""}</div>`;
   }
   function preview(s) {
-    return `<div class="an-pane-heading">${panelTitle("play", "Animation preview")}${tiny("guide", "Toggle center guide", "cross")}</div>
-    <div class="an-preview" style="height:${s.previewSize}px"><canvas aria-label="Current frame preview"></canvas></div>
+    return `<div class="an-pane-heading">${panelTitle("play", "Animation preview")}<span class="an-preview-actions">${button("previewreset", "Reset view", "", "an-reset-view")}${tiny("guide", "Toggle center guide", "cross")}</span></div>
+    <div class="an-preview" tabindex="0" role="group" aria-label="Animation preview. Space plays or pauses. Left and right arrows step through frames." style="height:${s.previewSize}px"><canvas aria-label="Current frame preview. Drag to pan, scroll to zoom." title="Drag to pan · Scroll to zoom"></canvas></div>
     <div class="an-preview-bar">${tiny("prev", "Previous frame", "prev")}${tiny("play", "Play or pause", "play")}${tiny("next", "Next frame", "next")}<span data-frameinfo></span></div>
     <input data-v="scrub" class="an-scrub" type="range" aria-label="Scrub frames" min="0" max="${Math.max(0, sequence().length - 1)}" value="0">
+    <div class="an-transfer"><button type="button" class="an-btn an-pixel-handoff" data-a="toPixel">${icon("grid")}<span>Open in True Pixel</span></button>${button("toPixelAll", "Open whole sheet", "", "an-whole-sheet")}</div>
     <div class="an-three">${input("FPS", "fps", s.fps, "number", 'min="0.1" max="120" step="any"')}${input("Start", "start", s.selected.length ? s.selected[0] + 1 : "", "number", 'min="1"')}${input("End", "end", s.selected.length ? s.selected.at(-1) + 1 : "", "number", 'min="1"')}</div>
     ${select("Playback", "mode", s.mode, [
       ["loop", "Loop"],
@@ -898,7 +955,7 @@ export function mountAnalyzer(root, studio) {
     ])}${select("Quality", "quality", s.quality, [
       ["hd", "HD"],
       ["fast", "Fast"],
-    ])}</div>${button("previewreset", "Reset preview zoom")}</details>
+    ])}</div></details>
     <details class="an-fold"><summary>Pixel Snap</summary><div class="an-two">${select(
       "Pixel size",
       "block",
@@ -969,6 +1026,7 @@ export function mountAnalyzer(root, studio) {
       );
     });
     if (current) {
+      updatePixelHandoff();
       drawSheet();
       drawCombat();
       filmstrip();
@@ -1190,8 +1248,8 @@ export function mountAnalyzer(root, studio) {
       c.clientWidth,
       c.clientHeight,
       combatZoom,
-      previewZoomPan.x,
-      previewZoomPan.y,
+      combatPan.x,
+      combatPan.y,
       false,
       true,
     );
@@ -1207,21 +1265,28 @@ export function mountAnalyzer(root, studio) {
       c.clientWidth,
       c.clientHeight,
       s.previewZoom,
-      previewZoomPan.x,
-      previewZoomPan.y,
+      previewPan.x,
+      previewPan.y,
       s.guide,
     );
     const ids = sequence(),
-      pos = ids.indexOf(s.active);
+      pos = sequencePosition(ids);
     $("[data-frameinfo]").textContent =
       "Frame " + (s.active + 1) + " / " + s.grid.cols * s.grid.rows;
     $v("scrub").max = Math.max(0, ids.length - 1);
     $v("scrub").value = Math.max(0, pos);
     $v("scrub").disabled = !ids.length;
     const p = $('[data-a="play"]');
-    p.innerHTML = icon(play ? "pause" : "play");
-    p.setAttribute("aria-pressed", String(play));
-    p.title = play ? "Pause" : "Play";
+    p.disabled = !ids.length;
+    $('[data-a="prev"]').disabled = !ids.length;
+    $('[data-a="next"]').disabled = !ids.length;
+    if (p.getAttribute("aria-pressed") !== String(play)) {
+      // Keep the pointer's original target connected between press and release.
+      p.querySelector("path").setAttribute("d", icons[play ? "pause" : "play"]);
+      p.setAttribute("aria-pressed", String(play));
+      p.title = play ? "Pause" : "Play";
+      p.setAttribute("aria-label", p.title + " animation");
+    }
     const o = s.offsets[s.active] || { x: 0, y: 0 };
     if ($("[data-offset]"))
       $("[data-offset]").textContent =
@@ -1301,6 +1366,7 @@ export function mountAnalyzer(root, studio) {
   function tickNeeded() {
     if (
       !raf &&
+      !document.hidden &&
       (play || tab === "playground") &&
       root.isConnected &&
       root.getClientRects().length
@@ -1357,6 +1423,7 @@ export function mountAnalyzer(root, studio) {
     if (active !== undefined) s.active = active;
     sectionId = null;
     play = false;
+    updatePixelHandoff();
     drawSheet();
     filmstrip();
     refreshPreview();
@@ -1775,7 +1842,10 @@ export function mountAnalyzer(root, studio) {
     else if (key === "previewSize") s.previewSize = +value;
     else if (key === "scrub") {
       const id = sequence()[+value];
-      if (id !== undefined) activeFrame(id);
+      if (id !== undefined) {
+        playPos = +value;
+        activeFrame(id);
+      }
       return;
     } else if (key.startsWith("box-")) {
       const b = s.boxes[s.active];
@@ -1956,7 +2026,7 @@ export function mountAnalyzer(root, studio) {
           a === "combatfit"
             ? 1
             : clamp(combatZoom * (a === "combatin" ? 1.25 : 0.8), 0.2, 12);
-        if (a === "combatfit") previewZoomPan = { x: 0, y: 0 };
+        if (a === "combatfit") combatPan = { x: 0, y: 0 };
         render();
         break;
       case "section":
@@ -1984,23 +2054,13 @@ export function mountAnalyzer(root, studio) {
         s.guide = !s.guide;
         refreshPreview();
         break;
-      case "play":
-        setPlay(!play);
-        tickNeeded();
-        break;
       case "prev":
-      case "next": {
-        const ids = sequence(),
-          i = ids.indexOf(s.active);
-        if (ids.length)
-          activeFrame(
-            ids[(i + (a === "prev" ? -1 : 1) + ids.length) % ids.length],
-          );
+      case "next":
+        stepPreview(a === "prev" ? -1 : 1);
         break;
-      }
       case "previewreset":
         s.previewZoom = 1;
-        previewZoomPan = { x: 0, y: 0 };
+        previewPan = { x: 0, y: 0 };
         refreshPreview();
         break;
       case "center": {
@@ -2136,18 +2196,31 @@ export function mountAnalyzer(root, studio) {
         );
         break;
       }
+      case "toPixelAll":
+      case "toPixel":
       case "toStudio": {
-        const ids = sequence();
+        const selection = sequence();
+        const whole =
+          a === "toPixelAll" || (a === "toPixel" && !selection.length);
+        const ids = whole ? span(s.grid.cols * s.grid.rows) : selection;
         if (!ids.length) throw Error("Select frames to edit.");
-        await studio.importFrames(
-          ids.map((i) => rendered(s, i)),
-          s.name,
-        );
+        const activeSection = whole ? null : section();
+        const clip = {
+          frames: ids.map((i) => rendered(s, i)),
+          name: s.name,
+          fps: activeSection?.fps ?? s.fps,
+          loop: activeSection?.loop ?? s.mode !== "once",
+        };
+        if (a !== "toStudio") {
+          await studio.openTruePixel(clip);
+          break;
+        }
+        await studio.importFrames(clip.frames, clip.name);
         if (studio.restoreProjectState)
           await studio.restoreProjectState({
             ...studio.getProjectState?.(),
-            fps: section()?.fps || s.fps,
-            loop: section()?.loop ?? s.mode !== "once",
+            fps: clip.fps,
+            loop: clip.loop,
           });
         break;
       }
@@ -2162,6 +2235,7 @@ export function mountAnalyzer(root, studio) {
     if (e.target.dataset.v === "scrub" && current) {
       const i = sequence()[+e.target.value];
       if (i !== undefined) {
+        playPos = +e.target.value;
         current.active = i;
         play = false;
         drawSheet();
@@ -2175,6 +2249,13 @@ export function mountAnalyzer(root, studio) {
     if (!b) return;
     const d = b.dataset;
     try {
+      if (d.a === "play") {
+        const pointerActivation =
+          e.detail > 0 && pressedTransport?.button === b;
+        setPlay(pointerActivation ? pressedTransport.start : !play);
+        pressedTransport = null;
+        return;
+      }
       if (d.a) {
         await action(d.a);
         return;
@@ -2306,6 +2387,10 @@ export function mountAnalyzer(root, studio) {
     }
   });
   root.addEventListener("pointerdown", (e) => {
+    if (pan || !e.isPrimary) return;
+    const transport = e.target.closest('[data-a="play"]');
+    pressedTransport =
+      transport && e.button === 0 ? { button: transport, start: !play } : null;
     const handle = e.target.closest("[data-resize]");
     if (handle) {
       e.preventDefault();
@@ -2319,22 +2404,28 @@ export function mountAnalyzer(root, studio) {
     }
     const c = e.target.closest("canvas");
     if (!c || !current) return;
+    const preview = c.matches(".an-preview canvas");
+    const alternatePan = e.button === 1 || (e.altKey && e.button === 0);
     if (
-      (e.button === 1 || (e.altKey && e.button === 0)) &&
-      (c.matches(".an-sheet-canvas,.an-combat-canvas") ||
-        c.closest(".an-preview"))
+      (preview && (e.button === 0 || e.button === 1)) ||
+      (alternatePan && c.matches(".an-sheet-canvas,.an-combat-canvas"))
     ) {
       e.preventDefault();
       root.setPointerCapture(e.pointerId);
+      if (preview) c.parentElement.focus({ preventScroll: true });
+      const camera = preview ? previewPan : combatPan;
       pan = {
+        pointerId: e.pointerId,
         element: c,
+        camera,
         clientX: e.clientX,
         clientY: e.clientY,
-        x: previewZoomPan.x,
-        y: previewZoomPan.y,
+        x: camera.x,
+        y: camera.y,
         left: c.parentElement.scrollLeft,
         top: c.parentElement.scrollTop,
       };
+      root.classList.toggle("an-preview-panning", preview);
       return;
     }
     if (e.button !== 0) return;
@@ -2410,15 +2501,19 @@ export function mountAnalyzer(root, studio) {
       return;
     }
     if (pan) {
+      if (e.pointerId !== pan.pointerId) return;
       const dx = e.clientX - pan.clientX,
         dy = e.clientY - pan.clientY;
       if (pan.element.matches(".an-sheet-canvas")) {
         pan.element.parentElement.scrollLeft = pan.left - dx;
         pan.element.parentElement.scrollTop = pan.top - dy;
       } else {
-        previewZoomPan = { x: pan.x + dx, y: pan.y + dy };
-        refreshPreview();
-        drawCombat();
+        // Canvas painting already applies the device-pixel ratio.
+        // Keep camera offsets and pointer deltas in viewport CSS pixels.
+        pan.camera.x = pan.x + dx;
+        pan.camera.y = pan.y + dy;
+        if (pan.element.matches(".an-preview canvas")) refreshPreview();
+        else drawCombat();
       }
       return;
     }
@@ -2467,7 +2562,17 @@ export function mountAnalyzer(root, studio) {
       drawCombat();
     }
   });
-  function release() {
+  function releasePan(e) {
+    if (!pan || e.pointerId !== pan.pointerId) return;
+    pan = null;
+    root.classList.remove("an-preview-panning");
+    if (root.hasPointerCapture(e.pointerId))
+      root.releasePointerCapture(e.pointerId);
+  }
+  root.addEventListener("lostpointercapture", releasePan);
+  function release(e) {
+    if (pan && e.pointerId !== pan.pointerId) return;
+    releasePan(e);
     if (resizeDrag) {
       try {
         localStorage.setItem(
@@ -2478,7 +2583,6 @@ export function mountAnalyzer(root, studio) {
       resizeDrag = null;
     }
     painting = null;
-    pan = null;
     if (rectDrag) {
       const moved = rectDrag.moved;
       rectDrag = null;
@@ -2486,7 +2590,10 @@ export function mountAnalyzer(root, studio) {
     }
   }
   root.addEventListener("pointerup", release);
-  root.addEventListener("pointercancel", release);
+  root.addEventListener("pointercancel", (e) => {
+    pressedTransport = null;
+    release(e);
+  });
   root.addEventListener(
     "wheel",
     (e) => {
@@ -2525,13 +2632,22 @@ export function mountAnalyzer(root, studio) {
     )
       return;
     const k = e.key.toLowerCase();
+    if (
+      e.target.closest(".an-preview") &&
+      [" ", "arrowleft", "arrowright"].includes(k)
+    ) {
+      e.preventDefault();
+      if (k !== " ") stepPreview(k === "arrowleft" ? -1 : 1);
+      else if (!e.repeat) setPlay(!play);
+      return;
+    }
     if (tab === "combat" && (k === "delete" || k === "backspace")) {
       e.preventDefault();
       delete current.boxes[current.active];
       render();
     }
     if (
-      tab === "playground" &&
+      e.target.closest(".an-playground") &&
       [
         "arrowleft",
         "arrowright",
@@ -2595,6 +2711,21 @@ export function mountAnalyzer(root, studio) {
     }
   });
   resizeObserver.observe(root);
+  function suspendPreview() {
+    play = false;
+    pressedTransport = null;
+    keys.clear();
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    prevT = 0;
+    refreshPreview();
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) suspendPreview();
+    else tickNeeded();
+  });
+  document.addEventListener("freeze", suspendPreview);
+  window.addEventListener("pagehide", suspendPreview);
   try {
     fromStudio();
   } catch (err) {
@@ -2617,13 +2748,7 @@ export function mountAnalyzer(root, studio) {
         render();
       }
     },
-    onHide() {
-      play = false;
-      keys.clear();
-      if (raf) cancelAnimationFrame(raf);
-      raf = 0;
-      prevT = 0;
-    },
+    onHide: suspendPreview,
     refresh() {
       drawSheet();
       drawCombat();

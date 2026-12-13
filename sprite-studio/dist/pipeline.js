@@ -148,6 +148,23 @@ function waitForMedia(video, event, signal) {
     if (signal?.aborted) abort();
   });
 }
+// Start is inclusive and end is exclusive for both preview and extraction.
+export function videoSamplingGrid(duration, options = {}) {
+  if (!Number.isFinite(duration) || duration <= 0) return null;
+  const start = Math.max(0, finite(options.start, 0));
+  const end = Math.min(duration, finite(options.end, duration));
+  if (end <= start) return null;
+  const step = clamp(whole(options.step, 1), 1, 1000);
+  const fps = clamp(finite(options.fps, 12), 0.1, 120);
+  const fixedCount = options.sampling === "count";
+  const count = fixedCount
+    ? Math.max(1, whole(options.targetFrames, 8))
+    : Math.max(1, Math.ceil(((end - start) * fps) / step - 1e-7));
+  const interval = fixedCount ? (end - start) / count : step / fps;
+  const timeAt = (index) =>
+    Math.max(start, Math.min(end - 0.000001, start + index * interval));
+  return { start, end, count, interval, timeAt };
+}
 async function videoFrames(file, options) {
   const { onProgress, signal } = options;
   const video = document.createElement("video");
@@ -170,19 +187,12 @@ async function videoFrames(file, options) {
       throw new Error(
         "The clip has no readable duration. Re-export it as MP4 or WebM.",
       );
-    const start = Math.max(0, finite(options.start, 0));
-    const end = Math.min(video.duration, finite(options.end, video.duration));
-    if (!(end > start))
+    const grid = videoSamplingGrid(video.duration, options);
+    if (!grid)
       throw new Error(
         "Choose an end time after the start and within the clip.",
       );
-    const step = clamp(whole(options.step, 1), 1, 1000);
-    const fps = clamp(finite(options.fps, 12), 0.1, 120);
-    const fixedCount = options.sampling === "count";
-    const count = fixedCount
-      ? Math.max(1, whole(options.targetFrames, 8))
-      : Math.max(1, Math.ceil(((end - start) * fps) / step - 1e-7));
-    const interval = fixedCount ? (end - start) / count : step / fps;
+    const { start, end, count, interval } = grid;
     options.onClipInfo?.({ start, end, count, fps: 1 / interval });
     const [w, h] = scaledSize(
       video.videoWidth,
@@ -193,7 +203,7 @@ async function videoFrames(file, options) {
     const frames = [];
     for (let i = 0; i < count; i++) {
       signal?.throwIfAborted();
-      const time = Math.min(end - 0.000001, start + i * interval);
+      const time = grid.timeAt(i);
       if (Math.abs(video.currentTime - time) > 0.000001 || video.seeking) {
         const seek = waitForMedia(video, "seeked", signal);
         video.currentTime = Math.max(0, time);

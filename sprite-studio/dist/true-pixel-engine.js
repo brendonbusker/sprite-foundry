@@ -159,10 +159,22 @@ function resize(src, s) {
     y = s.align === "feet" ? h - rh : Math.floor((h - rh) / 2);
   if (s.sampling === "mode") g.drawImage(modeResize(src, rw, rh, s.cap), x, y);
   else g.drawImage(src, x, y, rw, rh);
-  return c;
+  return {
+    canvas: c,
+    placement: { x, y, w: rw, h: rh },
+    // The longer stretch axis sets a common preview scale while retaining
+    // square target pixels and the aspect ratio of the unmodified source.
+    scale: stretch ? Math.max(w / src.width, h / src.height) : ratio,
+  };
 }
-function crop(src) {
-  const b = alphaBounds(src);
+const fullRect = (canvas) => ({
+  x: 0,
+  y: 0,
+  w: canvas.width,
+  h: canvas.height,
+});
+const emptyRect = () => ({ x: 0, y: 0, w: 1, h: 1 });
+function crop(src, b) {
   if (!b) return newCanvas(1, 1);
   const out = newCanvas(b.w, b.h);
   out.getContext("2d").drawImage(src, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
@@ -231,14 +243,14 @@ async function cutout(src, s, signal) {
   return f;
 }
 function enhance(im, s) {
+  if (!s.edge && !s.outline) return im;
   const d = im.data,
     w = im.width;
-  const original = s.edge || s.outline ? d.slice() : null,
+  const original = d.slice(),
     k = Number(s.edgeStrength) / 100,
     ink = rgb(s.outlineColor);
   for (let i = 0; i < d.length; i += 4) {
     if (d[i + 3] === 0) continue;
-    if (!original) continue;
     const n = i / 4,
       x = n % w,
       y = Math.floor(n / w),
@@ -272,6 +284,22 @@ function enhance(im, s) {
   }
   return im;
 }
+function adjustTone(im, s) {
+  if (!Number(s.contrast) && !Number(s.brightness)) return im;
+  const gain = (Number(s.contrast) + 100) / (100 - Number(s.contrast) * 0.7),
+    bias = Number(s.brightness) * 1.5;
+  const tone = Uint8ClampedArray.from({ length: 256 }, (_, v) =>
+    Math.round((v - 128) * gain + 128 + bias),
+  );
+  const data = im.data;
+  for (let i = 0; i < data.length; i += 4) {
+    if (!data[i + 3]) continue;
+    data[i] = tone[data[i]];
+    data[i + 1] = tone[data[i + 1]];
+    data[i + 2] = tone[data[i + 2]];
+  }
+  return im;
+}
 function paletteFrom(images, n) {
   const total = images.reduce((sum, im) => sum + im.width * im.height, 0),
     sample = [];
@@ -290,18 +318,43 @@ function paletteFrom(images, n) {
   }).map((c) => c.slice(0, 3));
 }
 const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const linearSRGB = Float64Array.from({ length: 256 }, (_, byte) => {
+  const s = byte / 255;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+});
+const labCurve = (t) =>
+  t > 216 / 24389 ? Math.cbrt(t) : ((24389 / 27) * t + 16) / 116;
+const cos26 = Math.cos((26 * Math.PI) / 180),
+  sin26 = Math.sin((26 * Math.PI) / 180);
+
+// Match in DIN99b perceptual space (Cui et al., doi:10.1002/col.10066).
+// Comparing gamma-encoded RGB weighted toward green often turns tans and blues gray.
+function perceptualColor([red, green, blue]) {
+  const r = linearSRGB[red],
+    g = linearSRGB[green],
+    b = linearSRGB[blue];
+  const x = labCurve((0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047),
+    y = labCurve(0.2126729 * r + 0.7151522 * g + 0.072175 * b),
+    z = labCurve((0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883);
+  const lightness = 116 * y - 16,
+    aStar = 500 * (x - y),
+    bStar = 200 * (y - z);
+  const e = cos26 * aStar + sin26 * bStar,
+    f = 0.83 * (cos26 * bStar - sin26 * aStar);
+  const chroma = Math.hypot(e, f);
+  const scale = chroma ? (23 * Math.log1p(0.075 * chroma)) / chroma : 0;
+  // The final common rotation of e and f leaves pairwise distances unchanged.
+  return [303.67 * Math.log1p(0.0039 * lightness), scale * e, scale * f];
+}
+
 function remap(im, palette, s) {
   const d = im.data,
     w = im.width,
     size = w * im.height;
-  const gain = (Number(s.contrast) + 100) / (100 - Number(s.contrast) * 0.7),
-    bias = Number(s.brightness) * 1.5;
-  const displayPalette = palette.map((rgb) =>
-    rgb.map((v) => Math.round(clamp((v - 128) * gain + 128 + bias, 0, 255))),
-  );
   const diffusion = s.dither === "floyd",
     ordered = s.dither === "ordered",
     error = diffusion ? new Float32Array(size * 3) : null;
+  const paletteCoordinates = palette.map(perceptualColor);
   const cache = new Map(),
     intensity = s.intensity / 100;
   for (let p = 0; p < size; p++) {
@@ -320,13 +373,14 @@ function remap(im, palette, s) {
     const key = (v[0] << 16) | (v[1] << 8) | v[2];
     let index = cache.get(key);
     if (index === undefined) {
+      const [lightness, a, b] = perceptualColor(v);
       let best = Infinity;
       for (let c = 0; c < palette.length; c++) {
-        const rgb = palette[c],
+        const point = paletteCoordinates[c],
           dist =
-            (v[0] - rgb[0]) ** 2 * 0.3 +
-            (v[1] - rgb[1]) ** 2 * 0.59 +
-            (v[2] - rgb[2]) ** 2 * 0.11;
+            (lightness - point[0]) ** 2 +
+            (a - point[1]) ** 2 +
+            (b - point[2]) ** 2;
         if (dist < best) {
           index = c;
           best = dist;
@@ -347,12 +401,12 @@ function remap(im, palette, s) {
             error[j * 3 + c] +=
               ((v[c] - palette[index][c]) * weight * intensity) / 16;
     }
-    d[i] = displayPalette[index][0];
-    d[i + 1] = displayPalette[index][1];
-    d[i + 2] = displayPalette[index][2];
+    d[i] = palette[index][0];
+    d[i + 1] = palette[index][1];
+    d[i + 2] = palette[index][2];
     if (s.hardAlpha) d[i + 3] = d[i + 3] >= s.alphaCutoff ? 255 : 0;
   }
-  return displayPalette;
+  return palette;
 }
 function stabilize(images, s) {
   if (!s.temporal || images.length < 3 || Number(s.stability) <= 0) return;
@@ -384,7 +438,8 @@ export async function convertPixels(frames, settings = {}, options = {}) {
   if (!frames.length) throw Error("Choose at least one frame to convert.");
   const s = { ...pixelDefaults, ...settings },
     images = [],
-    canvases = [];
+    canvases = [],
+    geometry = [];
   const report = async (stage, i) => {
     options.signal?.throwIfAborted();
     options.onProgress?.(stage, i, frames.length);
@@ -395,11 +450,24 @@ export async function convertPixels(frames, settings = {}, options = {}) {
     let f = frames[i];
     if (s.prekey || s.background === "neural")
       f = await cutout(f, s, options.signal);
-    if (s.fit === "stretch") f = crop(f);
-    let out = resize(f, s);
+    let sourceRect = fullRect(f);
+    if (s.fit === "stretch") {
+      const bounds = alphaBounds(f);
+      sourceRect = bounds || emptyRect();
+      f = crop(f, bounds);
+    }
+    const resized = resize(f, s);
+    let out = resized.canvas;
+    geometry.push({
+      source: sourceRect,
+      placement: resized.placement,
+      output: fullRect(out),
+      scale: resized.scale,
+    });
     if (!s.prekey && s.background !== "neural")
       out = await cutout(out, s, options.signal);
-    images.push(enhance(pixels(out), s));
+    // Adjust the input before choosing swatches so named presets stay on-palette.
+    images.push(adjustTone(enhance(pixels(out), s), s));
     canvases.push(out);
   }
   const fixed =
@@ -415,8 +483,12 @@ export async function convertPixels(frames, settings = {}, options = {}) {
   return {
     frames: canvases.map((c, i) => {
       paint(c, images[i]);
-      return s.fit === "tight" ? crop(c) : c;
+      if (s.fit !== "tight") return c;
+      const bounds = alphaBounds(c);
+      geometry[i].output = bounds || emptyRect();
+      return crop(c, bounds);
     }),
+    geometry,
     palette,
   };
 }

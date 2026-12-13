@@ -1,5 +1,6 @@
 import {
   importFiles,
+  videoSamplingGrid,
   processFrames,
   exportFrames,
   saveProject,
@@ -213,6 +214,11 @@ export function openImportDialog(
     <div data-grid hidden>${fields(field("Columns", "columns", num("columns", 4, 1, 1200)), field("Rows", "rows", num("rows", 1, 1, 1200)), field("Frame count", "frameCount", num("frameCount", "", 1, 1200, 1, "All cells")))}
       ${fields(field("Outer margin (px)", "margin", num("margin", 0, 0, 4096)), field("Cell spacing (px)", "spacing", num("spacing", 0, 0, 4096)))}</div>
     <div data-video hidden><video class="px-source-video" controls playsinline preload="metadata"></video>
+      <div class="px-sample-nav" role="group" aria-label="Step through extraction samples" title="Use the left and right arrow keys to step between samples">
+        <button type="button" class="px-button" data-sample-step="-1" aria-disabled="true">Previous sample</button>
+        <output data-playhead aria-live="off">—</output>
+        <button type="button" class="px-button" data-sample-step="1" aria-disabled="true">Next sample</button>
+      </div>
       <div class="px-video-info"><span data-clip-meta></span><button class="px-button" type="button" data-mark="start">Set start here</button><button class="px-button" type="button" data-mark="end">Set end here</button><button class="px-button" type="button" data-range>Preview range</button><button class="px-button" type="button" data-job="pose">Save frame as pose</button></div>
       ${field(
         "Sampling method",
@@ -226,9 +232,9 @@ export function openImportDialog(
           "rate",
         ),
       )}
-      <div data-sample-rate>${fields(field("Sample rate (FPS)", "fps", num("fps", fpsOf(studio), 0.1, 120, "any")), field("Keep every Nth frame", "step", num("step", 1, 1, 1200)))}</div>
+      <div data-sample-rate>${fields(field("Sample rate (FPS)", "fps", num("fps", fpsOf(studio), 0.1, 120, "any")), field("Keep every Nth frame", "step", num("step", 1, 1, 1000)))}</div>
       <div data-sample-count hidden>${field("Frames across the selected interval", "targetFrames", num("targetFrames", 8, 1, 1200))}</div>
-      ${fields(field("Start time (s)", "start", num("start", 0, 0, 86400, 0.01)), field("End time (s)", "end", num("end", "", 0, 86400, 0.01, "End of clip")))}${box("deduplicate", "Skip consecutive duplicate samples")}</div>
+      ${fields(field("Start time (s)", "start", num("start", 0, 0, 86400, "any")), field("End time (s)", "end", num("end", "", 0, 86400, "any", "End of clip")))}${box("deduplicate", "Skip consecutive duplicate samples")}</div>
     ${field(
       "Longest frame side",
       "maxSide",
@@ -280,25 +286,73 @@ export function openImportDialog(
   const player = q(".px-source-video");
   let previewURL,
     playingRange = false;
+  const sampleNav = q(".px-sample-nav"),
+    previousSample = q('[data-sample-step="-1"]'),
+    nextSample = q('[data-sample-step="1"]'),
+    playhead = q("[data-playhead]");
+  let sampleGrid = null;
+  function sampleNeighbors() {
+    if (!sampleGrid) return { previous: -1, next: -1, current: -1 };
+    const { start, interval, count } = sampleGrid;
+    const position = (player.currentTime - start) / interval;
+    const nearest = Math.round(position);
+    // Browsers can round a seek time to milliseconds. A near-exact match must
+    // still step forward instead of redisplaying the same extraction sample.
+    const onSample =
+      Math.abs(position - nearest) <= Math.min(0.05, 0.001 / interval);
+    const index = onSample ? nearest : position;
+    const previous = Math.min(count - 1, Math.ceil(index) - 1);
+    const next = Math.max(0, Math.floor(index) + 1);
+    const current = onSample && nearest >= 0 && nearest < count ? nearest : -1;
+    return { previous, next: next < count ? next : -1, current };
+  }
+  function updatePlayhead() {
+    const { previous, next, current } = sampleNeighbors();
+    previousSample.setAttribute("aria-disabled", String(previous < 0));
+    nextSample.setAttribute("aria-disabled", String(next < 0));
+    const label =
+      current >= 0
+        ? "Sample " + (current + 1) + " of " + sampleGrid.count
+        : "Playhead";
+    const text = Number.isFinite(player.duration)
+      ? label + " · " + player.currentTime.toFixed(3) + " s"
+      : "—";
+    playhead.setAttribute("aria-live", player.paused ? "polite" : "off");
+    if (playhead.textContent !== text) playhead.textContent = text;
+  }
+  function stepSample(direction) {
+    if (!sampleGrid || ui.busy) return;
+    const { previous, next } = sampleNeighbors();
+    const index = direction < 0 ? previous : next;
+    if (index < 0) return;
+    playingRange = false;
+    player.pause();
+    player.currentTime = sampleGrid.timeAt(index);
+    updatePlayhead();
+  }
+  previousSample.onclick = () => stepSample(-1);
+  nextSample.onclick = () => stepSample(1);
+  sampleNav.onkeydown = (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    stepSample(event.key === "ArrowLeft" ? -1 : 1);
+  };
   const clipInfo = () => {
     const duration = player.duration;
+    sampleGrid = null;
     if (!Number.isFinite(duration)) {
       q("[data-clip-meta]").textContent = "";
+      updatePlayhead();
       return;
     }
-    const v = ui.read(),
-      start = Math.max(0, Number(v.start)),
-      end = v.end === "" ? duration : Math.min(duration, Number(v.end));
-    const count =
-      v.sampling === "count"
-        ? Number(v.targetFrames)
-        : Math.max(
-            0,
-            Math.ceil(
-              ((end - start) * Number(v.fps)) / Math.max(1, Number(v.step)) -
-                0.0000001,
-            ),
-          );
+    const values = ui.read();
+    const timingFields =
+      values.sampling === "count" ? ["targetFrames"] : ["step", "fps"];
+    const editingNumber = ["start", "end", ...timingFields].some(
+      (key) => ui.form.elements.namedItem(key).validity.badInput,
+    );
+    sampleGrid = editingNumber ? null : videoSamplingGrid(duration, values);
+    updatePlayhead();
     q("[data-clip-meta]").textContent =
       duration.toFixed(2) +
       " s · " +
@@ -306,7 +360,7 @@ export function openImportDialog(
       " × " +
       player.videoHeight +
       " px · " +
-      count +
+      (sampleGrid?.count || 0) +
       " sampled frames";
   };
   const releaseVideo = () => {
@@ -322,21 +376,20 @@ export function openImportDialog(
   ui.form.addEventListener("input", clipInfo);
   for (const mark of ui.d.querySelectorAll("[data-mark]"))
     mark.onclick = () => {
-      q("[name=" + mark.dataset.mark + "]").value =
-        player.currentTime.toFixed(2);
+      q("[name=" + mark.dataset.mark + "]").value = String(
+        Number(player.currentTime.toFixed(6)),
+      );
       clipInfo();
     };
   q("[data-range]").onclick = async () => {
-    const start = Number(q("[name=start]").value) || 0,
-      end = Number(q("[name=end]").value) || player.duration;
-    if (end <= start || start >= player.duration) {
+    if (!sampleGrid) {
       ui.status(
         "Choose an end time after the start and within the clip.",
         true,
       );
       return;
     }
-    player.currentTime = start;
+    player.currentTime = sampleGrid.start;
     playingRange = true;
     try {
       await player.play();
@@ -345,9 +398,10 @@ export function openImportDialog(
       ui.status("The browser could not play this clip.", true);
     }
   };
+  player.onseeked = updatePlayhead;
   player.ontimeupdate = () => {
-    const end = Number(q("[name=end]").value) || player.duration;
-    if (playingRange && player.currentTime >= end) {
+    updatePlayhead();
+    if (playingRange && (!sampleGrid || player.currentTime >= sampleGrid.end)) {
       player.pause();
       playingRange = false;
     }
@@ -366,6 +420,8 @@ export function openImportDialog(
         clipInfo();
       };
     }
+    sampleGrid = null;
+    updatePlayhead();
     q("[name=maxSide]").value = video ? "512" : "0";
     for (const [key, value] of Object.entries(options)) {
       const input = ui.form.elements.namedItem(key);
@@ -404,7 +460,7 @@ export function openImportDialog(
       );
       frame.getContext("2d").drawImage(player, 0, 0, frame.width, frame.height);
       const poseTime = player.currentTime,
-        name = sourceName(file) + " · pose " + poseTime.toFixed(2) + "s";
+        name = sourceName(file) + " · pose " + poseTime.toFixed(3) + "s";
       await saveProject(
         [frame],
         name,

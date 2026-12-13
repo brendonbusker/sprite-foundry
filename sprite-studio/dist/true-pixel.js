@@ -12,6 +12,9 @@ const escape = (s) =>
       ],
   );
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const maxPixelSide = 512;
+const sizePresets = [16, 32, 48, 64, 96, 128, 256];
+const colorPresets = [8, 16, 32, 64, 128, 256];
 const label = (title, html) =>
   '<label class="tp-field"><span>' + title + "</span>" + html + "</label>";
 const opts = (items) =>
@@ -94,6 +97,37 @@ function getProfiles() {
     return {};
   }
 }
+function resolutionSlider(axis, title) {
+  return (
+    '<label class="tp-field tp-resolution" data-resolution-row="' +
+    axis +
+    '">' +
+    "<span>" +
+    title +
+    '<span class="tp-resolution-value" data-resolution-read="' +
+    axis +
+    '" aria-hidden="true"></span></span>' +
+    '<input type="range" min="1" max="' +
+    maxPixelSide +
+    '" step="1" aria-label="' +
+    title +
+    '" data-resolution="' +
+    axis +
+    '">' +
+    "</label>"
+  );
+}
+function presetButtons(prefix, label, values) {
+  return (
+    '<div class="tp-chips" data-presets="' +
+    prefix +
+    '" role="group" aria-label="' +
+    label +
+    '">' +
+    values.map((n) => btn(prefix + "-" + n, n)).join("") +
+    "</div>"
+  );
+}
 function settingsPanel() {
   const scale = sel(
     "scale",
@@ -106,16 +140,17 @@ function settingsPanel() {
     "<h2>Pixel settings</h2></div>" +
     disclosure(
       "Resolution",
-      pair(
-        num("width", "Width (px)", 1, 512),
-        num("height", "Height (px)", 1, 512),
-      ) +
+      '<div class="tp-resolution-home"><div class="tp-scrubbers">' +
+        resolutionSlider("target", "Longest side") +
+        resolutionSlider("width", "Target width") +
+        resolutionSlider("height", "Target height") +
+        "</div></div>" +
+        pair(
+          num("width", "Width (px)", 1, maxPixelSide),
+          num("height", "Height (px)", 1, maxPixelSide),
+        ) +
         box("lock", "Lock source aspect ratio") +
-        '<div class="tp-chips">' +
-        [16, 32, 48, 64, 96, 128, 256]
-          .map((n) => btn("preset-" + n, n))
-          .join("") +
-        "</div>" +
+        presetButtons("preset", "Target resolution presets", sizePresets) +
         sel("fit", "Frame fit", [
           ["animation", "Animation · fixed canvas"],
           ["tight", "Tight crop"],
@@ -127,13 +162,15 @@ function settingsPanel() {
             ["feet", "Ground line"],
           ]),
           scale,
-        ),
+        ) +
+        '<span class="tp-scale-dim" data-scaled-size></span>',
       true,
     ) +
     disclosure(
       "Color & dithering",
       sel("palette", "Palette", ["Auto extract", ...Object.keys(presets)]) +
         num("colors", "Maximum auto colors", 2, 256) +
+        presetButtons("colors", "Maximum auto color presets", colorPresets) +
         box("shared", "Use one palette across all frames") +
         sel("dither", "Dithering", [
           ["none", "None"],
@@ -197,7 +234,7 @@ function settingsPanel() {
     )
   );
 }
-export function mountTruePixel(root, studio) {
+export function mountTruePixel(root, studio, initialClip = null) {
   if (root._pixel) return root._pixel;
   root.classList.add("tp-root");
   root.innerHTML =
@@ -212,7 +249,7 @@ export function mountTruePixel(root, studio) {
     'Conversion preview</h2><div class="tp-row">' +
     btn("profiles", "Profiles", "settings") +
     btn("studio", "Use editor frames", "layers") +
-    '</div></div><div class="tp-split">' +
+    '</div></div><div class="tp-split" tabindex="0" role="group" aria-label="Original and pixel previews. Drag or use arrow keys to pan both. Press Home to recenter." aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home">' +
     ["source", "output"]
       .map(
         (k, i) =>
@@ -227,7 +264,7 @@ export function mountTruePixel(root, studio) {
           '"></span></div></div>',
       )
       .join("") +
-    '</div><div class="tp-playbar"><div class="tp-row">' +
+    '</div><div class="tp-mobile-resolution"></div><div class="tp-playbar"><div class="tp-row">' +
     btn("play", "Play", "play") +
     btn("prev", "", "prev") +
     btn("next", "", "next") +
@@ -241,9 +278,11 @@ export function mountTruePixel(root, studio) {
     opts(backgrounds) +
     '</select></label><input data-custom-background type="color" value="#36304c" aria-label="Custom preview background" hidden><label class="tp-check"><input data-pixelgrid type="checkbox">Grid</label><button class="tp-btn" type="button" data-do="out" aria-label="Zoom out">' +
     icon("minus", 13) +
-    '</button><button class="tp-btn" type="button" data-do="zoomreset">100%</button><button class="tp-btn" type="button" data-do="in" aria-label="Zoom in">' +
+    '</button><button class="tp-btn" type="button" data-do="zoomreset" title="Reset zoom and center both previews">100%</button><button class="tp-btn" type="button" data-do="in" aria-label="Zoom in">' +
     icon("plus", 13) +
-    "</button></div></section>" +
+    "</button>" +
+    btn("recenter", "Recenter", "adjust") +
+    "</div></section>" +
     '<section class="tp-card"><div class="tp-cardhead"><h2>' +
     icon("film", 17) +
     'Frame queue</h2><span class="tp-meta" data-count></span></div><div class="tp-strip" aria-label="Source frame list"></div><div class="tp-queuefoot"><div class="tp-row">' +
@@ -260,6 +299,18 @@ export function mountTruePixel(root, studio) {
     button = (a) => q('[data-do="' + a + '"]');
   button("prev").setAttribute("aria-label", "Previous frame");
   button("next").setAttribute("aria-label", "Next frame");
+  button("recenter").title = "Center both previews at the current zoom";
+  // On a phone, keep the slider and its live preview within thumb reach.
+  const scrubbers = q(".tp-scrubbers");
+  const narrow = window.matchMedia("(max-width: 740px)");
+  const placeSliders = () => {
+    const host = q(
+      narrow.matches ? ".tp-mobile-resolution" : ".tp-resolution-home",
+    );
+    host.append(scrubbers);
+  };
+  placeSliders();
+  narrow.addEventListener("change", placeSliders);
   let settings = { ...pixelDefaults },
     frames = [],
     name = "Sprite",
@@ -289,6 +340,7 @@ export function mountTruePixel(root, studio) {
   const thumbnails = q(".tp-strip"),
     stageSource = q('[data-cell="source"] canvas'),
     stageResult = q('[data-cell="output"] canvas');
+  const geometryByResult = new WeakMap();
   const included = () =>
     frames.map((_, i) => i).filter((i) => !excluded.has(i));
   const status = (msg) => {
@@ -298,6 +350,100 @@ export function mountTruePixel(root, studio) {
     status(msg);
     studio.notify?.(msg);
   };
+  function setResolution(axis, value) {
+    const size = clamp(Math.round(Number(value) || 1), 1, maxPixelSide);
+    // A number input can emit change after its live input was clamped. The
+    // rounded short side may represent several valid long-side values.
+    if (axis !== "target" && size === settings[axis]) return false;
+    let { width, height } = settings;
+    if (settings.lock) {
+      // Measure against the source, so repeatedly dragging the control never
+      // accumulates rounding error in a narrow or tall sprite.
+      const longestAxis = sourceAspect >= 1 ? "width" : "height";
+      let longest = size;
+      if (axis !== "target" && axis !== longestAxis) {
+        longest = Math.min(
+          maxPixelSide,
+          size * Math.max(sourceAspect, 1 / sourceAspect),
+        );
+      }
+      width = Math.max(1, Math.round(longest * Math.min(sourceAspect, 1)));
+      height = Math.max(1, Math.round(longest * Math.min(1 / sourceAspect, 1)));
+    } else if (axis === "target") {
+      width = height = size;
+    } else if (axis === "width") {
+      width = size;
+    } else {
+      height = size;
+    }
+    const changed = width !== settings.width || height !== settings.height;
+    settings.width = width;
+    settings.height = height;
+    return changed;
+  }
+  function resolutionFields() {
+    const { width, height, lock } = settings;
+    const longest = Math.max(width, height);
+    for (const slider of all("[data-resolution]")) {
+      const axis = slider.dataset.resolution;
+      const target = axis === "target";
+      const value = target ? longest : settings[axis];
+      const row = slider.closest("[data-resolution-row]");
+      row.hidden = target !== lock;
+      slider.value = String(value);
+      const readout = target ? width + " × " + height + " px" : value + " px";
+      row.querySelector("[data-resolution-read]").textContent = readout;
+      slider.setAttribute("aria-valuetext", readout);
+    }
+    for (const size of sizePresets) {
+      const b = button("preset-" + size);
+      b.setAttribute(
+        "aria-pressed",
+        String(lock ? longest === size : width === size && height === size),
+      );
+      b.setAttribute(
+        "aria-label",
+        lock
+          ? size + " pixels on longest side"
+          : size + " by " + size + " pixels",
+      );
+    }
+    const group = q('[data-presets="colors"]');
+    const automatic = settings.palette === "Auto extract";
+    group.hidden = !automatic;
+    for (const count of colorPresets) {
+      const b = button("colors-" + count);
+      b.disabled = !automatic;
+      b.setAttribute("aria-label", count + " colors");
+      b.setAttribute(
+        "aria-pressed",
+        String(automatic && settings.colors === count),
+      );
+    }
+    scaledDimensions();
+  }
+  function applyResolutionInput(axis, value) {
+    const changed = setResolution(axis, value);
+    fields();
+    if (changed) dirty(true);
+  }
+  function scaledDimensions() {
+    const readout = q("[data-scaled-size]");
+    const frame =
+      settings.fit === "tight"
+        ? outputVersion === ver
+          ? output.get(index)
+          : null
+        : settings;
+    readout.hidden = !frame;
+    readout.textContent = frame
+      ? "Scaled PNG · " +
+        frame.width * settings.scale +
+        " × " +
+        frame.height * settings.scale +
+        " px"
+      : "";
+  }
   function fields() {
     all("[data-setting]").forEach((f) => {
       const k = f.dataset.setting;
@@ -334,6 +480,7 @@ export function mountTruePixel(root, studio) {
     })) {
       q('[data-setting="' + k + '"]').disabled = disabled;
     }
+    resolutionFields();
   }
   function stop() {
     clearTimeout(played);
@@ -366,13 +513,19 @@ export function mountTruePixel(root, studio) {
     q("[data-swatches]").replaceChildren();
     outputVersion = -1;
   }
-  function dirty() {
+  function dirty(keepPreview = false) {
     clearTimeout(debounce);
     busy?.abort();
     ver++;
-    resetOutput();
     stop();
-    paintPreview();
+    if (keepPreview && output.size) {
+      outputVersion = -1;
+      q('[data-cell="output"] .tp-overlay').textContent = "PREVIOUS RESULT";
+      scaledDimensions();
+    } else {
+      resetOutput();
+      paintPreview();
+    }
     updateButtons();
     status(
       frames.length
@@ -411,6 +564,9 @@ export function mountTruePixel(root, studio) {
           },
         );
         if (controller.signal.aborted || ver !== revision) return false;
+        result.frames.forEach((canvas, i) =>
+          geometryByResult.set(canvas, result.geometry[i]),
+        );
         output = new Map(chosen.map((i, j) => [i, result.frames[j]]));
         resultPalette = result.palette;
         outputVersion = revision;
@@ -447,6 +603,7 @@ export function mountTruePixel(root, studio) {
   }
   function draw(canvas, src, key) {
     const dim = q('[data-dim="' + key + '"]');
+    canvas.hidden = !src;
     if (!src) {
       canvas.width = 1;
       canvas.height = 1;
@@ -463,17 +620,77 @@ export function mountTruePixel(root, studio) {
     c.imageSmoothingEnabled = false;
     c.drawImage(src, 0, 0);
     dim.textContent = src.width + " × " + src.height + " px";
-    canvas.style.setProperty("--tp-ratio", src.width / src.height);
+  }
+  function placeCanvas(canvas, x, y, width, height) {
+    canvas.style.width = width + "px";
+    canvas.style.height = height + "px";
+    canvas.style.marginLeft = x + "px";
+    canvas.style.marginTop = y + "px";
+    // Both canvases zoom about the same point, even when a crop leaves the
+    // center of the original sprite outside the exported frame.
+    canvas.style.transformOrigin = -x + "px " + -y + "px";
+  }
+  function layoutComparison() {
+    const src = frames[index];
+    if (!src) return;
+    const left = stageSource.parentElement,
+      right = stageResult.parentElement;
+    const width = Math.min(left.clientWidth, right.clientWidth) * 0.75;
+    const height = Math.min(
+      204,
+      Math.min(left.clientHeight, right.clientHeight) * 0.76,
+    );
+    if (!width || !height) return;
+    const referenceScale = Math.min(width / src.width, height / src.height);
+    const result = output.get(index),
+      geometry = result && geometryByResult.get(result);
+    const w = src.width * referenceScale,
+      h = src.height * referenceScale;
+    placeCanvas(stageSource, -w / 2, -h / 2, w, h);
+    if (!geometry) return;
+
+    // The converter maps a rectangle in the source onto an integer rectangle
+    // in the target canvas. A tight export keeps a subrectangle of that canvas.
+    // Align the centers of the source and placement rectangles in one camera.
+    const { source, placement, output: crop, scale } = geometry;
+    const pixel = referenceScale / scale;
+    const cx = (source.x + source.w / 2 - src.width / 2) * referenceScale;
+    const cy = (source.y + source.h / 2 - src.height / 2) * referenceScale;
+    placeCanvas(
+      stageResult,
+      cx + (crop.x - placement.x - placement.w / 2) * pixel,
+      cy + (crop.y - placement.y - placement.h / 2) * pixel,
+      result.width * pixel,
+      result.height * pixel,
+    );
   }
   function view() {
     for (const cv of [stageSource, stageResult])
       cv.style.transform =
         "translate(" + panX + "px," + panY + "px) scale(" + zoom + ")";
     button("zoomreset").textContent = Math.round(zoom * 100) + "%";
+    button("zoomreset").setAttribute(
+      "aria-label",
+      "Reset zoom and center previews. Current zoom " +
+        Math.round(zoom * 100) +
+        "%",
+    );
+    button("recenter").disabled = panX === 0 && panY === 0;
+  }
+  function recenter() {
+    panX = 0;
+    panY = 0;
+    view();
   }
   function paintPreview() {
     draw(stageSource, frames[index], "source");
     draw(stageResult, output.get(index), "output");
+    layoutComparison();
+    q('[data-cell="output"] .tp-overlay').textContent =
+      output.has(index) && outputVersion !== ver
+        ? "PREVIOUS RESULT"
+        : "PIXEL RESULT";
+    scaledDimensions();
     view();
     for (const tile of thumbnails.children) {
       const n = +tile.dataset.frame;
@@ -528,15 +745,7 @@ export function mountTruePixel(root, studio) {
     marker = null;
     sourceAspect = frames[0].width / frames[0].height;
     if (settings.lock) {
-      settings.width = Math.min(
-        64,
-        Math.max(1, Math.round(64 * Math.min(1, sourceAspect))),
-      );
-      settings.height = clamp(
-        Math.round(settings.width / sourceAspect),
-        1,
-        512,
-      );
+      setResolution("target", Math.max(settings.width, settings.height));
     }
     settings.fps = clamp(Number(fps) || 12, 0.1, 120);
     fields();
@@ -569,6 +778,10 @@ export function mountTruePixel(root, studio) {
         studio.getProjectState?.().loop ?? true,
         studio.getSourceClip?.() || null,
       );
+  };
+  const importClip = ({ frames, name, fps, loop }) => {
+    active = true;
+    source(frames, name, fps, loop);
   };
   const saveAdapter = () => {
     const out = included()
@@ -662,6 +875,8 @@ export function mountTruePixel(root, studio) {
     find("[data-do=load]").onclick = () => {
       if (!profiles[saved.value]) return;
       settings = { ...pixelDefaults, ...profiles[saved.value] };
+      if (settings.lock)
+        setResolution("target", Math.max(settings.width, settings.height));
       fields();
       dirty();
       d.close();
@@ -919,13 +1134,19 @@ export function mountTruePixel(root, studio) {
     active = true;
     try {
       if (key.startsWith("preset-")) {
-        const size = +key.slice(7);
-        settings.width = size;
-        settings.height = settings.lock
-          ? clamp(Math.round(size / sourceAspect), 1, 512)
-          : size;
-        fields();
-        dirty();
+        if (setResolution("target", +key.slice(7))) {
+          fields();
+          dirty(true);
+        }
+        return;
+      }
+      if (key.startsWith("colors-")) {
+        const count = Number(key.slice(7));
+        if (settings.palette === "Auto extract" && settings.colors !== count) {
+          settings.colors = count;
+          fields();
+          dirty(true);
+        }
         return;
       }
       switch (key) {
@@ -973,8 +1194,10 @@ export function mountTruePixel(root, studio) {
           break;
         case "zoomreset":
           zoom = 1;
-          panX = panY = 0;
-          view();
+          recenter();
+          break;
+        case "recenter":
+          recenter();
           break;
         case "out":
         case "in":
@@ -1028,6 +1251,10 @@ export function mountTruePixel(root, studio) {
   root.addEventListener("change", (e) => {
     const f = e.target,
       key = f.dataset.setting;
+    if (f.dataset.resolution) {
+      applyResolutionInput(f.dataset.resolution, f.value);
+      return;
+    }
     if (key) {
       let value =
         f.type === "checkbox"
@@ -1041,17 +1268,19 @@ export function mountTruePixel(root, studio) {
           Number(f.min),
           Number(f.max),
         );
+      if (key === "width" || key === "height") {
+        applyResolutionInput(key, value);
+        return;
+      }
       settings[key] = value;
-      if (key === "lock" && value)
-        settings.height = clamp(
-          Math.round(settings.width / sourceAspect),
-          1,
-          512,
-        );
-      if (settings.lock && key === "width")
-        settings.height = clamp(Math.round(value / sourceAspect), 1, 512);
-      if (settings.lock && key === "height")
-        settings.width = clamp(Math.round(value * sourceAspect), 1, 512);
+      if (key === "lock") {
+        const changed =
+          value &&
+          setResolution("target", Math.max(settings.width, settings.height));
+        fields();
+        if (changed) dirty(true);
+        return;
+      }
       fields();
       if (key === "fps" || key === "scale") return;
       if (key === "auto") {
@@ -1072,6 +1301,18 @@ export function mountTruePixel(root, studio) {
   });
   root.addEventListener("input", (e) => {
     const f = e.target;
+    if (f.dataset.resolution) {
+      applyResolutionInput(f.dataset.resolution, f.value);
+      return;
+    }
+    if (
+      f.matches('[data-setting="width"],[data-setting="height"]') &&
+      f.value !== "" &&
+      f.validity.valid
+    ) {
+      applyResolutionInput(f.dataset.setting, f.value);
+      return;
+    }
     if (f.matches("[data-setting][type=range]"))
       q('[data-read="' + f.dataset.setting + '"]').value = f.value;
     if (f.hasAttribute("data-thumb-size"))
@@ -1091,6 +1332,16 @@ export function mountTruePixel(root, studio) {
     }
   });
   const split = q(".tp-split");
+  const previewSize = new ResizeObserver(layoutComparison);
+  previewSize.observe(stageSource.parentElement);
+  previewSize.observe(stageResult.parentElement);
+  function endPan(event) {
+    if (!drag || (event && event.pointerId !== drag.id)) return;
+    const id = drag.id;
+    drag = null;
+    split.classList.remove("tp-panning");
+    if (split.hasPointerCapture(id)) split.releasePointerCapture(id);
+  }
   split.addEventListener(
     "wheel",
     (e) => {
@@ -1101,7 +1352,19 @@ export function mountTruePixel(root, studio) {
     { passive: false },
   );
   split.addEventListener("pointerdown", (e) => {
-    if (picking && e.target === stageSource && frames[index]) {
+    if (
+      !frames.length ||
+      drag ||
+      !e.isPrimary ||
+      (e.button !== 0 && e.button !== 1)
+    )
+      return;
+    if (
+      picking &&
+      e.button === 0 &&
+      e.target === stageSource &&
+      frames[index]
+    ) {
       const r = stageSource.getBoundingClientRect(),
         x = clamp(
           Math.floor(((e.clientX - r.left) * stageSource.width) / r.width),
@@ -1128,21 +1391,40 @@ export function mountTruePixel(root, studio) {
       dirty();
       return;
     }
-    if (e.button === 1 || e.altKey) {
-      e.preventDefault();
-      split.setPointerCapture(e.pointerId);
-      drag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
-    }
+    e.preventDefault();
+    split.focus({ preventScroll: true });
+    split.setPointerCapture(e.pointerId);
+    split.classList.add("tp-panning");
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, px: panX, py: panY };
   });
   split.addEventListener("pointermove", (e) => {
-    if (drag) {
-      panX = drag.px + e.clientX - drag.x;
-      panY = drag.py + e.clientY - drag.y;
-      view();
-    }
+    if (!drag || e.pointerId !== drag.id) return;
+    panX = drag.px + e.clientX - drag.x;
+    panY = drag.py + e.clientY - drag.y;
+    view();
   });
-  split.addEventListener("lostpointercapture", () => {
-    drag = null;
+  for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    split.addEventListener(event, endPan);
+  }
+  split.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || !frames.length) return;
+    if (e.key === "Home") {
+      e.preventDefault();
+      recenter();
+      return;
+    }
+    const step = e.shiftKey ? 40 : 12;
+    const offset = {
+      ArrowLeft: [-step, 0],
+      ArrowRight: [step, 0],
+      ArrowUp: [0, -step],
+      ArrowDown: [0, step],
+    }[e.key];
+    if (!offset) return;
+    e.preventDefault();
+    panX += offset[0];
+    panY += offset[1];
+    view();
   });
   root.addEventListener("dragover", (e) => {
     if (Array.from(e.dataTransfer.types).includes("Files")) e.preventDefault();
@@ -1155,11 +1437,14 @@ export function mountTruePixel(root, studio) {
   });
   fields();
   updateButtons();
-  importStudio();
+  if (initialClip) importClip(initialClip);
+  else importStudio();
   const api = {
     importStudio,
+    importClip,
     onHide() {
       active = false;
+      endPan();
       stop();
       clearTimeout(debounce);
       busy?.abort();
