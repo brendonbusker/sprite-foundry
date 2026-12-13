@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#f6f5fa" />
+    <title>Auto Sprite · Sprite Foundry</title>
+    <meta
+      name="description"
+      content="Create animated sprites, inspect sprite sheets and export game-ready assets in your browser."
+    />
+    <link rel="icon" href="./assets/mark.svg" />
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./processing.css" />
+    <link rel="stylesheet" href="./analyzer.css" />
+    <link rel="stylesheet" href="./generation.css" />
+    <link rel="stylesheet" href="./true-pixel.css" />
+  </head>
+  <body>
+    <header class="appbar">
+      <div class="top-inner">
+        <a class="brand" href="#auto-sprite" aria-label="Sprite Foundry home"
+          ><img src="./assets/mark.svg" alt="" /><span>Sprite Foundry</span></a
+        ><i class="brand-rule"></i>
+        <nav class="tool-nav" aria-label="Studio tools">
+          <a
+            href="#auto-sprite"
+            id="auto-link"
+            class="active"
+            aria-current="page"
+            ><i data-icon="spark"></i>Auto Sprite</a
+          ><a href="#sprite-analyzer" id="analyzer-link"
+            ><i data-icon="analyzer"></i>Sprite Analyzer</a
+          ><a href="#true-pixel" id="pixel-link"
+            ><i data-icon="pixels"></i>True Pixel</a
+          >
+        </nav>
+        <div class="nav-end">
+          <button class="plain library" id="library">
+            <i data-icon="library"></i><span>Asset library</span></button
+          ><span class="end-rule"></span
+          ><button
+            class="icon-button"
+            id="help"
+            title="Help and keyboard shortcuts"
+            aria-label="Help and keyboard shortcuts"
+          >
+            <i data-icon="help" data-size="20"></i>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main id="auto-page" class="studio-wrap">
+      <div class="page-head">
+        <div>
+          <h1>
+            Auto Sprite<span class="title-pixels" aria-hidden="true"
+              ><b></b><b></b><b></b
+            ></span>
+          </h1>
+          <p>Turn artwork and motion into game-ready sprite sheets.</p>
+        </div>
+        <div class="head-actions">
+          <button class="button" id="import">
+            <i data-icon="upload"></i>Import</button
+          ><button class="button primary" id="export">
+            <i data-icon="download"></i>Export sheet
+          </button>
+        </div>
+      </div>
+      <div class="workspace">
+        <aside class="card setup">
+          <div class="card-head">
+            <div class="section-title">
+              <i data-icon="settings"></i>
+              <h2>Sprite setup</h2>
+            </div>
+            <button
+              class="icon-button"
+              id="setup-more"
+              aria-label="Project actions"
+              title="Project actions"
+            >
+              <i data-icon="more"></i>
+            </button>
+          </div>
+          <section class="side-section source-section">
+            <div class="source-heading">
+              <h3>Source asset</h3>
+              <button
+                class="prompt-link"
+                id="prompts"
+                title="Prepare prompts for ChatGPT and Google Flow"
+              >
+                <i data-icon="spark" data-size="13"></i>Prompts
+              </button>
+            </div>
+            <div id="source-file" class="source-file">
+              <div class="source-thumb checkers" id="source-thumb"></div>
+              <div class="file-info">
+                <strong id="source-filename">ember-fox.png</strong
+                ><span id="source-meta">128 × 128 px</span>
+              </div>
+              <button
+                class="icon-button small"
+                id="replace-source"
+                title="Replace source"
+                aria-label="Replace source"
+              >
+                <i data-icon="swap" data-size="16"></i>
+              </button>
+            </div>
+            <button class="create-button" id="import-animation">
+              <i data-icon="film" data-size="16"></i>Import motion clip
+            </button>
+          </section>
+          <section class="side-section">
+            <h3>Animation</h3>
+            <label class="control-label" for="motion">Motion preset</label>
+            <div class="select-wrap">
+              <i data-icon="pulse"></i
+              ><select id="motion">
+                <option value="idle">Idle loop</option>
+                <option value="original">Original frames</option>
+                <option value="walk">Walk cycle</option>
+                <option value="run">Run cycle</option>
+                <option value="hover">Hover</option>
+                <option value="bounce">Jump</option>
+                <option value="shake">Shake</option>
+                <option value="spin">Spin</option>
+              </select>
+            </div>
+            <div class="two-fields">
+              <div>
+                <label class="control-label" for="frame-count"
+                  >Frame count</label
+                >
+                <div class="numeric">
+                  <input
+                    id="frame-count"
+                    type="number"
+                    min="1"
+                    max="120"
+                    value="8"
+                  />
+                </div>
+              </div>
+              <div>
+                <label class="control-label" for="fps">Frame rate</label>
+                <div class="numeric unit">
+                  <input
+                    id="fps"
+                    type="number"
+                    min="0.1"
+                    max="120"
+                    step="any"
+                    value="8"
+                  /><span>FPS</span>
+                </div>
+              </div>
+            </div>
+            <div class="loop-row">
+              <label for="loop">Loop playback</label
+              ><input type="checkbox" class="switch" id="loop" checked />
+            </div>
+          </section>
+          <section class="side-section output-section">
+            <h3>Output</h3>
+            <label class="control-label" for="size">Frame size</label
+            ><select id="size">
+              <option value="32">32 × 32 px</option>
+              <option value="64">64 × 64 px</option>
+              <option value="96">96 × 96 px</option>
+              <option value="128" selected>128 × 128 px</option>
+              <option value="256">256 × 256 px</option>
+              <option value="512">512 × 512 px</option>
+              <option value="native">Source dimensions</option>
+              <option value="custom">Custom dimensions…</option></select
+            ><button class="advanced-button" id="process">
+              <i data-icon="tune" data-size="16"></i>Background &amp;
+              processing<i data-icon="next" data-size="14"></i>
+            </button>
+          </section>
+        </aside>
+        <div class="edit-column">
+          <section class="card preview" id="preview">
+            <div class="card-head">
+              <div class="section-title">
+                <i data-icon="viewport"></i>
+                <h2>Sprite preview</h2>
+              </div>
+              <div class="preview-controls">
+                <div class="segment" aria-label="Preview mode">
+                  <button id="view-sprite" aria-pressed="true">Sprite</button
+                  ><button id="view-sheet" aria-pressed="false">Sheet</button
+                  ><button id="view-scene" aria-pressed="false">Scene</button>
+                </div>
+                <span class="end-rule"></span
+                ><button
+                  id="expand"
+                  class="icon-button"
+                  aria-label="Expand preview"
+                  title="Expand preview"
+                >
+                  <i data-icon="expand" data-size="17"></i>
+                </button>
+              </div>
+            </div>
+            <div class="stage grid-on" id="stage" aria-label="Sprite canvas">
+              <div class="stage-meta">
+                <span class="canvas-tag"
+                  ><b></b><span id="canvas-mode">SPRITE VIEW</span></span
+                ><span class="frame-tag" id="frame-tag">FRAME 01 / 08</span>
+              </div>
+              <div id="artboard" class="artboard">
+                <div class="art-surface" id="art-surface">
+                  <canvas
+                    id="preview-art"
+                    width="128"
+                    height="128"
+                    aria-label="Current sprite frame"
+                  ></canvas
+                  ><span class="corner c1"></span><span class="corner c2"></span
+                  ><span class="corner c3"></span
+                  ><span class="corner c4"></span>
+                </div>
+              </div>
+              <div class="stage-bottom">
+                <span class="size-readout"
+                  ><i data-icon="frame" data-size="14"></i
+                  ><span id="stage-size">128 × 128 px</span></span
+                >
+                <div class="stage-buttons">
+                  <button
+                    class="stage-btn"
+                    id="grid"
+                    title="Toggle canvas grid"
+                    aria-label="Toggle canvas grid"
+                    aria-pressed="true"
+                  >
+                    <i data-icon="grid" data-size="15"></i>
+                  </button>
+                  <div class="zoom">
+                    <button
+                      class="stage-btn"
+                      id="zoom-out"
+                      title="Zoom out"
+                      aria-label="Zoom out"
+                    >
+                      <i data-icon="minus" data-size="13"></i></button
+                    ><button
+                      id="zoom-level"
+                      title="Reset zoom"
+                      aria-label="Reset zoom"
+                    >
+                      200%</button
+                    ><button
+                      class="stage-btn"
+                      id="zoom-in"
+                      title="Zoom in"
+                      aria-label="Zoom in"
+                    >
+                      <i data-icon="plus" data-size="13"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="playbar">
+              <div class="transport">
+                <button
+                  id="play"
+                  class="play"
+                  title="Play animation (Space)"
+                  aria-label="Play animation"
+                >
+                  <i data-icon="play" data-size="15"></i></button
+                ><button
+                  class="icon-button small"
+                  id="prev"
+                  title="Previous frame"
+                  aria-label="Previous frame"
+                >
+                  <i data-icon="prev" data-size="16"></i></button
+                ><button
+                  class="icon-button small"
+                  id="next"
+                  title="Next frame"
+                  aria-label="Next frame"
+                >
+                  <i data-icon="next" data-size="16"></i></button
+                ><span class="end-rule"></span
+                ><span class="timing" id="play-time"
+                  >0.00 <em>/ 1.00 s</em></span
+                >
+              </div>
+              <div class="clip-name">
+                <span class="clip-dot"></span
+                ><span id="clip-name">Ember fox</span>
+              </div>
+            </div>
+          </section>
+          <section class="card timeline">
+            <div class="card-head">
+              <div class="section-title">
+                <i data-icon="film"></i>
+                <h2>Frame timeline</h2>
+                <span id="frame-badge" class="count-badge">8 frames</span>
+              </div>
+              <div class="timeline-actions">
+                <button
+                  id="undo"
+                  class="icon-button small"
+                  title="Undo (Ctrl+Z)"
+                  aria-label="Undo"
+                  disabled
+                >
+                  <i data-icon="undo" data-size="15"></i></button
+                ><button
+                  id="redo"
+                  class="icon-button small"
+                  title="Redo (Ctrl+Shift+Z)"
+                  aria-label="Redo"
+                  disabled
+                >
+                  <i data-icon="redo" data-size="15"></i></button
+                ><span class="end-rule"></span
+                ><button
+                  id="frame-more"
+                  class="icon-button small"
+                  title="Frame actions"
+                  aria-label="Frame actions"
+                >
+                  <i data-icon="more"></i>
+                </button>
+              </div>
+            </div>
+            <div
+              id="frame-strip"
+              class="frame-strip"
+              aria-label="Animation frames"
+            ></div>
+          </section>
+        </div>
+      </div>
+      <footer class="workspace-footer">
+        <span
+          ><b id="storage-dot"></b
+          ><span id="storage-status">Local workspace</span></span
+        ><button id="shortcut-help" class="plain">
+          <i data-icon="keyboard" data-size="16"></i>Keyboard shortcuts
+        </button>
+      </footer>
+    </main>
+    <main id="analyzer-page" class="studio-wrap" hidden></main>
+    <main id="true-pixel-page" class="studio-wrap" hidden></main>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

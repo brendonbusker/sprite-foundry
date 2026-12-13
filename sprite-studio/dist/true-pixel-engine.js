@@ -1,0 +1,422 @@
+import { newCanvas, processFrames, alphaBounds } from "./pipeline.js";
+import { quantize } from "./vendor/gifenc.js";
+
+const colors = (s) =>
+  s
+    .trim()
+    .split(/\s+/)
+    .map((hex) =>
+      hex
+        .replace("#", "")
+        .match(/../g)
+        .map((byte) => parseInt(byte, 16)),
+    );
+export const presets = {
+  "PICO-8": colors(
+    "000000 1d2b53 7e2553 008751 ab5236 5f574f c2c3c7 fff1e8 ff004d ffa300 ffec27 00e436 29adff 83769c ff77a8 ffccaa",
+  ),
+  "Sweetie-16": colors(
+    "1a1c2c 5d275d b13e53 ef7d57 ffcd75 a7f070 38b764 257179 29366f 3b5dc9 41a6f6 73eff7 f4f4f4 94b0c2 566c86 333c57",
+  ),
+  "Endesga 32": colors(
+    "be4a2f d77643 ead4aa e4a672 b86f50 733e39 3e2731 a22633 e43b44 f77622 feae34 fee761 63c74d 3e8948 265c42 193c3e 124e89 0099db 2ce8f5 ffffff c0cbdc 8b9bb4 5a6988 3a4466 262b44 181425 ff0044 68386c b55088 f6757a e8b796 c28569",
+  ),
+  "Game Boy": colors("0f380f 306230 8bac0f 9bbc0f"),
+  CGA: colors(
+    "000000 0000aa 00aa00 00aaaa aa0000 aa00aa aa5500 aaaaaa 555555 5555ff 55ff55 55ffff ff5555 ff55ff ffff55 ffffff",
+  ),
+  NES: colors(
+    "000000 626262 001fb2 2404c8 5200b2 730076 800024 730b00 522800 244400 005700 005c00 005324 003c76 ababab 0d57ff 4b30ff 8a13ff bc08d6 d21269 c72e00 9d5400 607b00 209800 00a300 009942 007db4 ffffff 53aeff 9085ff d365ff ff57ff ff5dcf ff7757 fa9e00 bdc700 7ae700 43f611 26ef7e 2cd5f6 4e4e4e b6e1ff ced1ff e9c3ff ffbaff ffbdf4 ffc6c3 ffd59a e9e681 cef481 b6fb9a a9fac3 a9f0f4 b8b8b8",
+  ),
+  Grayscale: Array.from({ length: 8 }, (_, i) =>
+    Array(3).fill(Math.round((i * 255) / 7)),
+  ),
+  "1-bit": [
+    [0, 0, 0],
+    [255, 255, 255],
+  ],
+};
+export const pixelDefaults = {
+  width: 64,
+  height: 64,
+  lock: true,
+  fit: "animation",
+  sampling: "area",
+  cap: 512,
+  palette: "Auto extract",
+  colors: 16,
+  shared: true,
+  dither: "none",
+  intensity: 65,
+  edge: false,
+  edgeStrength: 65,
+  outline: false,
+  outlineThreshold: 35,
+  outlineOpacity: 70,
+  outlineColor: "#161523",
+  contrast: 0,
+  brightness: 0,
+  hardAlpha: true,
+  alphaCutoff: 128,
+  background: "keep",
+  key: "#00ff00",
+  tolerance: 20,
+  prekey: true,
+  despill: true,
+  passes: 2,
+  temporal: true,
+  stability: 55,
+  auto: true,
+  scale: 4,
+  fps: 12,
+  loop: true,
+  align: "center",
+};
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const pixels = (frame) =>
+  frame
+    .getContext("2d", { willReadFrequently: true })
+    .getImageData(0, 0, frame.width, frame.height);
+const paint = (frame, image) => {
+  frame.getContext("2d").putImageData(image, 0, 0);
+  return frame;
+};
+const rgb = (hex) => colors(hex)[0];
+const yieldUI = () => new Promise((ok) => setTimeout(ok, 0));
+function modeResize(src, w, h, limit) {
+  const cap = clamp(Number(limit) || 512, 256, 1024),
+    ratio = Math.min(1, cap / Math.max(src.width, src.height));
+  let input = src;
+  if (ratio < 1) {
+    input = newCanvas(
+      Math.max(1, Math.round(src.width * ratio)),
+      Math.max(1, Math.round(src.height * ratio)),
+    );
+    input.getContext("2d").drawImage(src, 0, 0, input.width, input.height);
+  }
+  const { data, width: sw, height: sh } = pixels(input),
+    out = newCanvas(w, h),
+    dest = out.getContext("2d").createImageData(w, h);
+  // Count color bins per target cell. Unlike a box average this preserves the
+  // prevailing edge or flat color, including transparent background pixels.
+  const counts = new Uint16Array(4097),
+    touched = [];
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const left = Math.floor((x * sw) / w),
+        top = Math.floor((y * sh) / h),
+        right = Math.min(
+          sw,
+          Math.max(left + 1, Math.floor(((x + 1) * sw) / w)),
+        ),
+        bottom = Math.min(
+          sh,
+          Math.max(top + 1, Math.floor(((y + 1) * sh) / h)),
+        );
+      let best = 0,
+        at = 0,
+        high = 0;
+      const stride = Math.max(
+        1,
+        Math.ceil(Math.max(right - left, bottom - top) / 40),
+      );
+      for (let yy = top; yy < bottom; yy += stride)
+        for (let xx = left; xx < right; xx += stride) {
+          const i = (yy * sw + xx) * 4,
+            k =
+              data[i + 3] < 96
+                ? 4096
+                : ((data[i] >> 4) << 8) |
+                  ((data[i + 1] >> 4) << 4) |
+                  (data[i + 2] >> 4);
+          if (!counts[k]) touched.push(k);
+          const n = ++counts[k];
+          if (n > high) {
+            best = k;
+            at = i;
+            high = n;
+          }
+        }
+      if (best !== 4096)
+        dest.data.set(data.subarray(at, at + 4), (y * w + x) * 4);
+      for (const k of touched) counts[k] = 0;
+      touched.length = 0;
+    }
+  return paint(out, dest);
+}
+function resize(src, s) {
+  const w = clamp(Math.round(s.width), 1, 512),
+    h = clamp(Math.round(s.height), 1, 512),
+    stretch = s.fit === "stretch";
+  const ratio = Math.min(w / src.width, h / src.height),
+    rw = stretch ? w : Math.max(1, Math.round(src.width * ratio)),
+    rh = stretch ? h : Math.max(1, Math.round(src.height * ratio));
+  const c = newCanvas(w, h),
+    g = c.getContext("2d", { willReadFrequently: true });
+  g.imageSmoothingEnabled = s.sampling === "area";
+  g.imageSmoothingQuality = "high";
+  const x = Math.floor((w - rw) / 2),
+    y = s.align === "feet" ? h - rh : Math.floor((h - rh) / 2);
+  if (s.sampling === "mode") g.drawImage(modeResize(src, rw, rh, s.cap), x, y);
+  else g.drawImage(src, x, y, rw, rh);
+  return c;
+}
+function crop(src) {
+  const b = alphaBounds(src);
+  if (!b) return newCanvas(1, 1);
+  const out = newCanvas(b.w, b.h);
+  out.getContext("2d").drawImage(src, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
+  return out;
+}
+async function cutout(src, s, signal) {
+  if (s.background === "keep") return src;
+  const [f] = await processFrames([src], {
+    background: s.background,
+    keyColor: s.key,
+    tolerance: s.tolerance,
+    feather: 4,
+    despill: s.despill,
+    signal,
+  });
+  if (s.despill && s.passes > 0 && s.background !== "neural") {
+    const im = pixels(f),
+      d = im.data,
+      w = f.width,
+      h = f.height;
+    let key = rgb(s.key);
+    if (s.background === "green") key = [0, 255, 0];
+    else if (s.background === "blue") key = [0, 0, 255];
+    else if (s.background === "auto") {
+      const srcPix = pixels(src).data;
+      key = [srcPix[0], srcPix[1], srcPix[2]];
+    }
+    const primary = key.indexOf(Math.max(...key)),
+      second = (primary + 1) % 3,
+      third = (primary + 2) % 3;
+    // A distance field lets edge cleanup reach N pixels from clear regions
+    // without repeatedly traversing large source images.
+    const distance = new Uint8Array(w * h);
+    distance.fill(255);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const n = y * w + x;
+        distance[n] =
+          d[n * 4 + 3] < 96
+            ? 0
+            : Math.min(
+                x ? distance[n - 1] + 1 : 1,
+                y ? distance[n - w] + 1 : 1,
+                255,
+              );
+      }
+    for (let y = h - 1; y >= 0; y--)
+      for (let x = w - 1; x >= 0; x--) {
+        const n = y * w + x;
+        distance[n] = Math.min(
+          distance[n],
+          x < w - 1 ? distance[n + 1] + 1 : 1,
+          y < h - 1 ? distance[n + w] + 1 : 1,
+        );
+        const p = n * 4;
+        if (distance[n] && distance[n] <= s.passes && d[p + 3]) {
+          const other = Math.max(d[p + second], d[p + third]),
+            excess = d[p + primary] - other;
+          if (excess > 0 && Math.max(...key) - Math.min(...key) > 35)
+            d[p + primary] -=
+              excess * (1 - distance[n] / (Number(s.passes) + 1));
+        }
+      }
+    paint(f, im);
+  }
+  return f;
+}
+function enhance(im, s) {
+  const d = im.data,
+    w = im.width;
+  const original = s.edge || s.outline ? d.slice() : null,
+    k = Number(s.edgeStrength) / 100,
+    ink = rgb(s.outlineColor);
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) continue;
+    if (!original) continue;
+    const n = i / 4,
+      x = n % w,
+      y = Math.floor(n / w),
+      nei = [
+        x ? i - 4 : -1,
+        x < w - 1 ? i + 4 : -1,
+        y ? i - 4 * w : -1,
+        y < im.height - 1 ? i + 4 * w : -1,
+      ];
+    let diff = 0;
+    const mean = [0, 0, 0];
+    let count = 0;
+    for (const j of nei) {
+      if (j < 0 || original[j + 3] < 48) {
+        diff = 255;
+        continue;
+      }
+      count++;
+      for (let c = 0; c < 3; c++) {
+        mean[c] += original[j + c];
+        diff = Math.max(diff, Math.abs(original[j + c] - original[i + c]));
+      }
+    }
+    for (let c = 0; c < 3; c++) {
+      let v = original[i + c];
+      if (s.edge && count) v += (v - mean[c] / count) * k;
+      if (s.outline && diff > s.outlineThreshold * 2.55)
+        v += ((ink[c] - v) * s.outlineOpacity) / 100;
+      d[i + c] = v;
+    }
+  }
+  return im;
+}
+function paletteFrom(images, n) {
+  const total = images.reduce((sum, im) => sum + im.width * im.height, 0),
+    sample = [];
+  const stride = Math.max(1, Math.ceil(total / 42000));
+  let tick = 0;
+  for (const im of images) {
+    const d = im.data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue;
+      if (tick++ % stride === 0) sample.push(d[i], d[i + 1], d[i + 2], 255);
+    }
+  }
+  if (!sample.length) return [[0, 0, 0]];
+  return quantize(Uint8Array.from(sample), Math.max(2, Math.min(256, n)), {
+    format: "rgb565",
+  }).map((c) => c.slice(0, 3));
+}
+const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+function remap(im, palette, s) {
+  const d = im.data,
+    w = im.width,
+    size = w * im.height;
+  const gain = (Number(s.contrast) + 100) / (100 - Number(s.contrast) * 0.7),
+    bias = Number(s.brightness) * 1.5;
+  const displayPalette = palette.map((rgb) =>
+    rgb.map((v) => Math.round(clamp((v - 128) * gain + 128 + bias, 0, 255))),
+  );
+  const diffusion = s.dither === "floyd",
+    ordered = s.dither === "ordered",
+    error = diffusion ? new Float32Array(size * 3) : null;
+  const cache = new Map(),
+    intensity = s.intensity / 100;
+  for (let p = 0; p < size; p++) {
+    const i = p * 4;
+    if (!d[i + 3]) continue;
+    const x = p % w,
+      y = Math.floor(p / w),
+      offset = ordered
+        ? (bayer[(y & 3) * 4 + (x & 3)] - 7.5) * 4 * intensity
+        : 0;
+    const v = [0, 1, 2].map((c) =>
+      Math.round(
+        clamp(d[i + c] + (diffusion ? error[p * 3 + c] : offset), 0, 255),
+      ),
+    );
+    const key = (v[0] << 16) | (v[1] << 8) | v[2];
+    let index = cache.get(key);
+    if (index === undefined) {
+      let best = Infinity;
+      for (let c = 0; c < palette.length; c++) {
+        const rgb = palette[c],
+          dist =
+            (v[0] - rgb[0]) ** 2 * 0.3 +
+            (v[1] - rgb[1]) ** 2 * 0.59 +
+            (v[2] - rgb[2]) ** 2 * 0.11;
+        if (dist < best) {
+          index = c;
+          best = dist;
+        }
+      }
+      cache.set(key, index);
+    }
+    if (diffusion) {
+      const neighbors = [
+        [p + 1, 7, x + 1 < w],
+        [p + w - 1, 3, x > 0],
+        [p + w, 5, true],
+        [p + w + 1, 1, x + 1 < w],
+      ];
+      for (const [j, weight, ok] of neighbors)
+        if (ok && j < size && d[j * 4 + 3])
+          for (let c = 0; c < 3; c++)
+            error[j * 3 + c] +=
+              ((v[c] - palette[index][c]) * weight * intensity) / 16;
+    }
+    d[i] = displayPalette[index][0];
+    d[i + 1] = displayPalette[index][1];
+    d[i + 2] = displayPalette[index][2];
+    if (s.hardAlpha) d[i + 3] = d[i + 3] >= s.alphaCutoff ? 255 : 0;
+  }
+  return displayPalette;
+}
+function stabilize(images, s) {
+  if (!s.temporal || images.length < 3 || Number(s.stability) <= 0) return;
+  // Replace an isolated one-frame color excursion when its temporal neighbors
+  // agree. Never propagate a foreground pixel onto transparent background.
+  const copy = images.map((im) => im.data.slice()),
+    threshold = 3.1 * Number(s.stability);
+  for (let n = 0; n < images.length; n++) {
+    if (!s.loop && (n === 0 || n === images.length - 1)) continue;
+    const prev = copy[(n + copy.length - 1) % copy.length],
+      next = copy[(n + 1) % copy.length],
+      out = images[n].data;
+    for (let i = 0; i < out.length; i += 4) {
+      if (out[i + 3] < 128 || prev[i + 3] < 128 || next[i + 3] < 128) continue;
+      if (
+        prev[i] === next[i] &&
+        prev[i + 1] === next[i + 1] &&
+        prev[i + 2] === next[i + 2] &&
+        Math.abs(out[i] - prev[i]) +
+          Math.abs(out[i + 1] - prev[i + 1]) +
+          Math.abs(out[i + 2] - prev[i + 2]) <
+          threshold
+      )
+        out.set(prev.subarray(i, i + 3), i);
+    }
+  }
+}
+export async function convertPixels(frames, settings = {}, options = {}) {
+  if (!frames.length) throw Error("Choose at least one frame to convert.");
+  const s = { ...pixelDefaults, ...settings },
+    images = [],
+    canvases = [];
+  const report = async (stage, i) => {
+    options.signal?.throwIfAborted();
+    options.onProgress?.(stage, i, frames.length);
+    await yieldUI();
+  };
+  for (let i = 0; i < frames.length; i++) {
+    await report("Preparing", i + 1);
+    let f = frames[i];
+    if (s.prekey || s.background === "neural")
+      f = await cutout(f, s, options.signal);
+    if (s.fit === "stretch") f = crop(f);
+    let out = resize(f, s);
+    if (!s.prekey && s.background !== "neural")
+      out = await cutout(out, s, options.signal);
+    images.push(enhance(pixels(out), s));
+    canvases.push(out);
+  }
+  const fixed =
+    presets[s.palette] || (s.shared ? paletteFrom(images, s.colors) : null);
+  let palette = [];
+  for (let i = 0; i < images.length; i++) {
+    await report("Coloring", i + 1);
+    const p = remap(images[i], fixed || paletteFrom([images[i]], s.colors), s);
+    if (!i) palette = p;
+  }
+  stabilize(images, s);
+  options.signal?.throwIfAborted();
+  return {
+    frames: canvases.map((c, i) => {
+      paint(c, images[i]);
+      return s.fit === "tight" ? crop(c) : c;
+    }),
+    palette,
+  };
+}

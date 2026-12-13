@@ -1,0 +1,1183 @@
+import { icon, decorate } from "./icons.js";
+import { canvas, copyFrame, makeAnimation } from "./animation.js";
+import { readSession, saveSession } from "./session-store.js";
+const $ = (id) => document.getElementById(id),
+  clamp = (x, min, max) => Math.max(min, Math.min(max, x)),
+  pad = (n) => String(n).padStart(2, "0");
+decorate();
+let state = {
+  sourceClip: null,
+  frames: [],
+  sources: [],
+  name: "Ember fox",
+  sourceName: "ember-fox.png",
+  fps: 8,
+  loop: true,
+  motion: "idle",
+  frameIndex: 0,
+  columns: 4,
+  disabled: [],
+  size: "128",
+  outW: 128,
+  outH: 128,
+  isFox: true,
+};
+let undoStack = [],
+  redoStack = [],
+  view = "sprite",
+  isPlaying = false,
+  timer = 0,
+  zoom = 2,
+  grid = true,
+  analyzer = null,
+  analyzerMount = null,
+  truePixel = null,
+  truePixelMount = null,
+  noticeTimer,
+  savedTimer,
+  revision = 0,
+  currentTool = "auto",
+  sheetCache = null,
+  popover = null,
+  ready = false;
+const activeIndices = () =>
+  state.frames.map((_, i) => i).filter((i) => !state.disabled.includes(i));
+const activeFrames = () => activeIndices().map((i) => state.frames[i]);
+function notify(message) {
+  clearTimeout(noticeTimer);
+  $("notice").textContent = String(message);
+  $("notice").classList.add("visible");
+  noticeTimer = setTimeout(() => {
+    $("notice").classList.remove("visible");
+    $("notice").textContent = "";
+  }, 3700);
+}
+function safeRun(action) {
+  return async (...args) => {
+    try {
+      await action(...args);
+    } catch (e) {
+      console.error(e);
+      notify(e?.message || "The operation could not be completed.");
+    }
+  };
+}
+function bind(id, action) {
+  $(id).addEventListener("click", safeRun(action));
+}
+function snapshot() {
+  return {
+    ...state,
+    disabled: [...state.disabled],
+    frames: [...state.frames],
+    sources: [...state.sources],
+  };
+}
+function history() {
+  undoStack.push(snapshot());
+  const budget = 64e6;
+  let pixels = 0;
+  const seen = new Set();
+  let keep = 0;
+  for (let i = undoStack.length - 1; i >= 0 && keep < 24; i--) {
+    for (const f of [...undoStack[i].frames, ...undoStack[i].sources])
+      if (!seen.has(f)) {
+        seen.add(f);
+        pixels += f.width * f.height;
+      }
+    if (pixels > budget && keep) break;
+    keep++;
+  }
+  undoStack = undoStack.slice(-keep);
+  redoStack = [];
+}
+function changed() {
+  sheetCache = null;
+  renderAll();
+  scheduleSave();
+}
+function scheduleSave() {
+  if (!ready) return;
+  const ticket = ++revision;
+  clearTimeout(savedTimer);
+  $("storage-status").textContent = "Saving workspace…";
+  savedTimer = setTimeout(async () => {
+    try {
+      await saveSession(snapshot(), () => ticket === revision);
+      if (ticket === revision)
+        $("storage-status").textContent = "Saved on this device";
+    } catch {
+      if (ticket === revision)
+        $("storage-status").textContent =
+          "Session storage unavailable · export to keep your work";
+    }
+  }, 420);
+}
+function travel(forward) {
+  const from = forward ? redoStack : undoStack,
+    to = forward ? undoStack : redoStack;
+  if (!from.length) return;
+  stop();
+  to.push(snapshot());
+  state = from.pop();
+  changed();
+}
+function info() {
+  return {
+    fps: state.fps,
+    isFox: state.isFox,
+    loop: state.loop,
+    disabled: [...state.disabled],
+    columns: state.columns,
+    frameIndex: state.frameIndex,
+    projectName: state.name,
+    motion: state.motion,
+    size: state.size,
+    outW: state.outW,
+    outH: state.outH,
+    sourceName: state.sourceName,
+  };
+}
+function restoreMeta(obj = {}) {
+  state.fps = clamp(Number(obj.fps) || state.fps, 0.1, 120);
+  state.loop = obj.loop ?? state.loop;
+  state.disabled = Array.isArray(obj.disabled)
+    ? [...new Set(obj.disabled)].filter(
+        (i) => Number.isInteger(i) && i >= 0 && i < state.frames.length,
+      )
+    : [];
+  if (state.disabled.length === state.frames.length) state.disabled.pop();
+  state.frameIndex = clamp(obj.frameIndex || 0, 0, state.frames.length - 1);
+  state.columns = clamp(obj.columns || 4, 1, state.frames.length);
+  state.name = obj.projectName || state.name;
+  state.sourceName = obj.sourceName || state.sourceName;
+  state.motion = obj.motion || state.motion;
+  state.size = obj.size || state.size;
+  state.outW = obj.outW || state.frames[0]?.width;
+  state.outH = obj.outH || state.frames[0]?.height;
+  changed();
+}
+function importFrames(frames, name = "Untitled sprite") {
+  if (!Array.isArray(frames) || !frames.length)
+    throw Error("This source contains no frames.");
+  stop();
+  history();
+  state.sourceClip = null;
+  state.frames = [...frames];
+  state.sources = [...frames];
+  state.isFox = false;
+  state.name = String(name);
+  state.sourceName = String(name);
+  state.motion = "original";
+  state.frameIndex = 0;
+  state.disabled = [];
+  state.outW = frames[0].width;
+  state.outH = frames[0].height;
+  state.size = "native";
+  state.columns = Math.ceil(Math.sqrt(frames.length));
+  zoom = defaultZoom();
+  if (currentTool !== "auto") location.hash = "auto-sprite";
+  changed();
+}
+function defaultZoom() {
+  const f = state.frames[0];
+  if (!f) return 2;
+  const stage = $("stage"),
+    available = Math.min(
+      256,
+      Math.max(150, (stage.clientHeight || 330) - 65),
+      Math.max(160, (stage.clientWidth || 600) - 70),
+    );
+  return available / Math.max(f.width, f.height);
+}
+async function processing(name, ...args) {
+  const ui = await import("./processing-ui.js");
+  return ui[name](studio, ...args);
+}
+async function openGeneration(prompt = "", options = {}) {
+  const { openGeneration: open } = await import("./generation.js");
+  return open(prompt, options, studio);
+}
+const studio = {
+  getSourceClip: () => state.sourceClip,
+  setSourceClip: (file, options = {}) => {
+    state.sourceClip = file ? { file, options } : null;
+    scheduleSave();
+  },
+  sendFramesToAnalyzer: (frames, name, fps, loop = true) =>
+    switchTool("analyzer", [{ name, frames, fps, loop }]),
+  getFrames: activeFrames,
+  getAllFrames: () => [...state.frames],
+  getName: () => state.name,
+  getFPS: () => state.fps,
+  getCurrentIndex: () => state.frameIndex,
+  getFrameIndex: () => Math.max(0, activeIndices().indexOf(state.frameIndex)),
+  getSources: () => [...state.sources],
+  restoreSources: (sources, isFox) => {
+    if (sources?.length) {
+      state.sources = [...sources];
+      state.isFox = !!isFox;
+      changed();
+    }
+  },
+  getProjectState: info,
+  restoreProjectState: restoreMeta,
+  importFrames,
+  notify,
+  importFile: (file) => processing("openImportDialog", [file]),
+  openGeneration,
+  openAnalyzer: (clips) =>
+    switchTool("analyzer", Array.isArray(clips) ? clips : true),
+  openTruePixel: () => switchTool("pixel", true),
+};
+function labelName(name) {
+  return (
+    name
+      .replace(/\.[a-z0-9]{2,5}$/i, "")
+      .replace(/[_-]+/g, " ")
+      .trim() || "Untitled sprite"
+  );
+}
+function updateInputs() {
+  $("motion").value = state.motion;
+  $("fps").value = state.fps;
+  $("frame-count").max = Math.max(120, state.frames.length);
+  $("frame-count").value = state.frames.length;
+  $("loop").checked = state.loop;
+  $("size").value = state.size;
+  if (state.size === "custom")
+    $("size").selectedOptions[0].textContent =
+      state.outW + " × " + state.outH + " px (custom)";
+  $("source-filename").textContent = state.sourceName;
+  $("source-filename").title = state.sourceName;
+  const source = state.sources[0];
+  if (source) {
+    $("source-meta").textContent = source.width + " × " + source.height + " px";
+    $("source-thumb").replaceChildren(copyFrame(source));
+  }
+  $("clip-name").textContent = labelName(state.name);
+  $("undo").disabled = !undoStack.length;
+  $("redo").disabled = !redoStack.length;
+  const n = activeIndices().length;
+  $("frame-badge").textContent = n + " " + (n === 1 ? "frame" : "frames");
+  $("export").disabled = !n;
+}
+function renderTimeline() {
+  const strip = $("frame-strip"),
+    scroll = strip.scrollLeft;
+  strip.replaceChildren();
+  const items = document.createDocumentFragment();
+  state.frames.forEach((f, i) => {
+    const btn = document.createElement("button");
+    btn.className = "frame-tile";
+    btn.dataset.index = i;
+    btn.draggable = true;
+    btn.setAttribute(
+      "aria-label",
+      "Frame " + (i + 1) + (state.disabled.includes(i) ? ", excluded" : ""),
+    );
+    btn.title =
+      "Frame " + (i + 1) + " · Drag to reorder, right-click for actions";
+    if (state.disabled.includes(i)) btn.classList.add("excluded");
+    const art = document.createElement("span");
+    art.className = "tile-art";
+    const t = canvas(72, 58),
+      g = t.getContext("2d");
+    g.imageSmoothingEnabled = false;
+    const s = Math.min(t.width / f.width, t.height / f.height);
+    g.drawImage(
+      f,
+      Math.round((t.width - s * f.width) / 2),
+      Math.round((t.height - s * f.height) / 2),
+      Math.round(s * f.width),
+      Math.round(s * f.height),
+    );
+    art.append(t);
+    const label = document.createElement("span");
+    label.className = "frame-label";
+    label.textContent = pad(i + 1);
+    btn.append(art, label);
+    items.append(btn);
+  });
+  const add = document.createElement("button");
+  add.className = "add-frame-tile";
+  add.title = "Add frames";
+  add.setAttribute("aria-label", "Add frames");
+  add.innerHTML = icon("plus", 19);
+  add.onclick = () =>
+    popup(add, [
+      ["copy", "Duplicate current frame", duplicateFrame],
+      [
+        "upload",
+        "Append from file",
+        async () => {
+          const { openImportDialog } = await import("./processing-ui.js");
+          openImportDialog({
+            ...studio,
+            setSourceClip: () => {},
+            restoreProjectState: () => {},
+            importFrames: (frames) => {
+              stopAndEdit();
+              const first = state.frames.length;
+              state.frames.push(...frames);
+              state.frameIndex = first;
+              commitFrames();
+            },
+          });
+        },
+      ],
+      [
+        "frame",
+        "Insert blank frame",
+        () => {
+          stopAndEdit();
+          const f = state.frames[state.frameIndex],
+            at = state.frameIndex + 1;
+          state.frames.splice(at, 0, canvas(f.width, f.height));
+          state.disabled = state.disabled.map((i) => (i >= at ? i + 1 : i));
+          state.frameIndex = at;
+          commitFrames();
+        },
+      ],
+    ]);
+  items.append(add);
+  strip.append(items);
+  strip.scrollLeft = scroll;
+}
+function makeSheet() {
+  if (sheetCache) return sheetCache;
+  const list = activeFrames();
+  if (!list.length) return null;
+  const columns = Math.min(list.length, state.columns),
+    rows = Math.ceil(list.length / columns),
+    w = Math.max(...list.map((f) => f.width)),
+    h = Math.max(...list.map((f) => f.height));
+  // Keep preview allocation bounded even when users import long high-resolution clips.
+  const scale = Math.min(1, 1600 / (columns * w), 1000 / (rows * h)),
+    cw = Math.max(1, Math.floor(w * scale)),
+    ch = Math.max(1, Math.floor(h * scale)),
+    s = canvas(columns * cw, rows * ch),
+    g = s.getContext("2d");
+  g.imageSmoothingEnabled = false;
+  list.forEach((f, i) =>
+    g.drawImage(
+      f,
+      (i % columns) * cw + (cw - f.width * scale) / 2,
+      Math.floor(i / columns) * ch + (ch - f.height * scale) / 2,
+      f.width * scale,
+      f.height * scale,
+    ),
+  );
+  sheetCache = { image: s, w: columns * w, h: rows * h };
+  return sheetCache;
+}
+function draw() {
+  const frame = state.frames[state.frameIndex];
+  if (!frame) return;
+  const art = $("preview-art"),
+    stage = $("stage"),
+    surface = $("art-surface");
+  const sheet = view === "sheet" ? makeSheet() : null,
+    target = sheet?.image || frame;
+  if (art.width !== target.width || art.height !== target.height) {
+    art.width = target.width;
+    art.height = target.height;
+  }
+  const g = art.getContext("2d");
+  g.clearRect(0, 0, art.width, art.height);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(target, 0, 0);
+  const availW = Math.max(70, stage.clientWidth - 75),
+    availH = Math.max(70, stage.clientHeight - (view === "scene" ? 95 : 58));
+  let factor = zoom;
+  if (view === "sheet")
+    factor =
+      Math.min(availW / target.width, availH / target.height) *
+      (zoom / defaultZoom());
+  if (view === "scene") factor *= 0.72;
+  const scale = factor;
+  art.style.width = Math.max(1, Math.round(target.width * scale)) + "px";
+  art.style.height = Math.max(1, Math.round(target.height * scale)) + "px";
+  surface.style.transform =
+    view === "scene" ? "translateX(" + sceneX + "px)" : "";
+  $("zoom-level").textContent = Math.round(scale * 100) + "%";
+  $("stage-size").textContent =
+    (sheet?.w ?? frame.width) + " × " + (sheet?.h ?? frame.height) + " px";
+  $("frame-tag").textContent =
+    "FRAME " + pad(state.frameIndex + 1) + " / " + pad(state.frames.length);
+  $("canvas-mode").textContent = {
+    sprite: "SPRITE VIEW",
+    sheet: "SHEET VIEW",
+    scene: "SCENE VIEW",
+  }[view];
+  stage.classList.toggle("scene", view === "scene");
+  stage.classList.toggle("grid-on", grid);
+  [$("view-sprite"), $("view-sheet"), $("view-scene")].forEach((b, i) =>
+    b.setAttribute(
+      "aria-pressed",
+      String(["sprite", "sheet", "scene"][i] === view),
+    ),
+  );
+  const indices = activeIndices(),
+    position = indices.indexOf(state.frameIndex);
+  $("play-time").innerHTML =
+    (Math.max(0, position) / state.fps).toFixed(2) +
+    " <em>/ " +
+    (indices.length / state.fps).toFixed(2) +
+    " s</em>";
+  const previous = $("frame-strip").querySelector(".selected");
+  previous?.classList.remove("selected");
+  previous?.setAttribute("aria-pressed", "false");
+  const tile = $("frame-strip").children[state.frameIndex];
+  tile?.classList.add("selected");
+  tile?.setAttribute("aria-pressed", "true");
+}
+function renderAll() {
+  updateInputs();
+  renderTimeline();
+  draw();
+}
+function stop() {
+  clearTimeout(timer);
+  isPlaying = false;
+  $("play").innerHTML = icon("play", 15);
+  $("play").title = "Play animation (Space)";
+  $("play").setAttribute("aria-label", "Play animation");
+}
+function selectFrame(index, scroll = false) {
+  state.frameIndex = clamp(index, 0, state.frames.length - 1);
+  draw();
+  if (scroll) {
+    const item = $("frame-strip").children[state.frameIndex],
+      strip = $("frame-strip");
+    if (item) {
+      const r = item.getBoundingClientRect(),
+        v = strip.getBoundingClientRect();
+      if (r.left < v.left) strip.scrollLeft -= v.left - r.left + 9;
+      if (r.right > v.right) strip.scrollLeft += r.right - v.right + 9;
+    }
+  }
+}
+function step(direction, wrap = true) {
+  const a = activeIndices();
+  let j = a.indexOf(state.frameIndex) + direction;
+  if (!a.length) return false;
+  if (!wrap && (j < 0 || j >= a.length)) return false;
+  selectFrame(a[(j + a.length) % a.length], true);
+  return true;
+}
+function play() {
+  if (isPlaying) {
+    stop();
+    return;
+  }
+  if (!state.frames.length) return;
+  if (
+    state.disabled.includes(state.frameIndex) ||
+    (!state.loop && state.frameIndex === activeIndices().at(-1))
+  )
+    selectFrame(activeIndices()[0]);
+  isPlaying = true;
+  $("play").innerHTML = icon("pause", 15);
+  $("play").title = "Pause animation (Space)";
+  $("play").setAttribute("aria-label", "Pause animation");
+  function tick() {
+    if (!isPlaying) return;
+    if (!step(1, state.loop)) {
+      stop();
+      return;
+    }
+    timer = setTimeout(tick, 1000 / state.fps);
+  }
+  timer = setTimeout(tick, 1000 / state.fps);
+}
+function applySettings(motion, count, size, width, height) {
+  if (!count || !state.sources.length) return;
+  const source = state.sources[0];
+  if (
+    count *
+      Math.max(1, width || source.width) *
+      Math.max(1, height || source.height) >
+    64e6
+  )
+    throw Error("Choose fewer frames or smaller output dimensions.");
+  stop();
+  const next = makeAnimation(
+    state.sources,
+    motion,
+    count,
+    width,
+    height,
+    state.isFox,
+  );
+  history();
+  state.frames = next;
+  state.motion = motion;
+  state.size = size;
+  state.outW = width || source.width;
+  state.outH = height || source.height;
+  state.disabled = [];
+  state.frameIndex = 0;
+  zoom = defaultZoom();
+  changed();
+}
+function settingsChanged() {
+  const v = $("size").value;
+  const s = v === "native" ? 0 : v === "custom" ? state.outW : Number(v),
+    h = v === "custom" ? state.outH : s;
+  const count = clamp(
+    Math.round(Number($("frame-count").value) || state.frames.length),
+    1,
+    Math.max(120, state.frames.length),
+  );
+  applySettings($("motion").value, count, v, s, h);
+}
+function stopAndEdit() {
+  stop();
+  history();
+}
+function commitFrames() {
+  state.frameIndex = clamp(state.frameIndex, 0, state.frames.length - 1);
+  state.sources = [...state.frames];
+  state.isFox = false;
+  state.motion = "original";
+  changed();
+}
+function disableFrame() {
+  if (state.disabled.includes(state.frameIndex)) {
+    stopAndEdit();
+    state.disabled = state.disabled.filter((i) => i !== state.frameIndex);
+  } else {
+    if (activeIndices().length < 2) {
+      notify("Keep at least one frame in the animation.");
+      return;
+    }
+    stopAndEdit();
+    state.disabled.push(state.frameIndex);
+  }
+  changed();
+}
+function duplicateFrame() {
+  stopAndEdit();
+  const i = state.frameIndex + 1;
+  state.frames.splice(i, 0, state.frames[i - 1]);
+  state.disabled = state.disabled.map((n) => (n >= i ? n + 1 : n));
+  state.frameIndex = i;
+  commitFrames();
+}
+function removeFrame() {
+  if (state.frames.length < 2) {
+    notify("Keep at least one frame in the animation.");
+    return;
+  }
+  stopAndEdit();
+  const i = state.frameIndex;
+  state.frames.splice(i, 1);
+  state.disabled = state.disabled
+    .filter((n) => n !== i)
+    .map((n) => (n > i ? n - 1 : n));
+  if (state.disabled.length === state.frames.length) state.disabled.pop();
+  commitFrames();
+}
+function reorder(from, to) {
+  if (
+    !Number.isInteger(from) ||
+    from < 0 ||
+    from >= state.frames.length ||
+    from === to
+  )
+    return;
+  stopAndEdit();
+  const old = state.frames.map((f, i) => ({
+    f,
+    disabled: state.disabled.includes(i),
+  }));
+  old.splice(to, 0, old.splice(from, 1)[0]);
+  state.frames = old.map((o) => o.f);
+  state.disabled = old
+    .map((o, i) => (o.disabled ? i : -1))
+    .filter((i) => i >= 0);
+  state.frameIndex = to;
+  commitFrames();
+}
+function dialog(title, html, attach) {
+  const d = document.createElement("dialog");
+  d.className = "sf-dialog";
+  d.innerHTML =
+    '<header><h2></h2><button class="icon-button" aria-label="Close">' +
+    icon("close") +
+    '</button></header><div class="sf-body">' +
+    html +
+    "</div>";
+  d.querySelector("h2").textContent = title;
+  d.querySelector("header button").onclick = () => d.close();
+  d.addEventListener("close", () => d.remove());
+  d.addEventListener("click", (e) => {
+    if (e.target === d) {
+      const r = d.getBoundingClientRect();
+      if (
+        e.clientX < r.left ||
+        e.clientX > r.right ||
+        e.clientY < r.top ||
+        e.clientY > r.bottom
+      )
+        d.close();
+    }
+  });
+  document.body.append(d);
+  attach?.(d);
+  d.showModal();
+  return d;
+}
+function editorDialog(title, fields, onApply) {
+  const d = dialog(title, "<form></form>");
+  const form = d.querySelector("form"),
+    controls = [];
+  fields.forEach(({ label, type = "number", value, min, max }) => {
+    const l = document.createElement("label");
+    l.textContent = label;
+    const input = document.createElement("input");
+    input.type = type;
+    input.value = value;
+    input.required = true;
+    if (min != null) input.min = min;
+    if (max != null) input.max = max;
+    l.append(input);
+    form.append(l);
+    controls.push(input);
+  });
+  const buttons = document.createElement("div");
+  buttons.className = "sf-buttons";
+  buttons.innerHTML =
+    '<button type="button" class="button">Cancel</button><button class="button primary">Apply</button>';
+  buttons.firstChild.onclick = () => d.close();
+  form.append(buttons);
+  form.onsubmit = safeRun(async (e) => {
+    e.preventDefault();
+    await onApply(
+      ...controls.map((c) =>
+        c.type === "number" ? Number(c.value) : c.value.trim(),
+      ),
+    );
+    d.close();
+  });
+  controls[0].focus();
+  controls[0].select();
+}
+function popup(anchor, items) {
+  closePopup();
+  const p = document.createElement("div");
+  popover = p;
+  p.className = "sf-pop";
+  p.setAttribute("role", "menu");
+  items.forEach(([name, label, fn]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.innerHTML = icon(name, 16);
+    b.append(document.createTextNode(label));
+    b.onclick = safeRun(() => {
+      closePopup();
+      return fn();
+    });
+    p.append(b);
+  });
+  document.body.append(p);
+  const r = anchor.getBoundingClientRect();
+  p.style.left =
+    clamp(r.right - p.offsetWidth, 6, innerWidth - p.offsetWidth - 6) + "px";
+  p.style.top =
+    (r.bottom + 5 + p.offsetHeight < innerHeight
+      ? r.bottom + 5
+      : Math.max(5, r.top - p.offsetHeight - 5)) + "px";
+  p.firstChild?.focus();
+}
+function closePopup() {
+  popover?.remove();
+  popover = null;
+}
+function attachSheet() {
+  const d = dialog(
+    "Attach keyed sheet",
+    '<form><p>Attach a processed sheet to this animation and keep its source video and timing.</p><label>Transparent sheet<input type="file" accept="image/png,image/webp" required name="image"></label><div class="two-fields"><label>Columns<input type="number" min="1" max="1200" name="columns" required></label><label>Rows<input type="number" min="1" max="1200" name="rows" required></label></div><label>Frame count<input type="number" min="1" max="1200" name="count" required></label><div class="sf-buttons"><button class="button primary">Attach sheet</button></div></form>',
+  );
+  const form = d.querySelector("form"),
+    v = form.elements;
+  v.columns.value = state.columns;
+  v.rows.value = Math.ceil(state.frames.length / state.columns);
+  v.count.value = state.frames.length;
+  form.onsubmit = safeRun(async (e) => {
+    e.preventDefault();
+    if (+v.count.value > +v.rows.value * +v.columns.value)
+      throw Error("The frame count exceeds the grid size.");
+    const file = v.image.files[0];
+    const start = revision;
+    const { importFiles } = await import("./pipeline.js");
+    const frames = await importFiles([file], {
+      mode: "sheet",
+      columns: +v.columns.value,
+      rows: +v.rows.value,
+      frameCount: +v.count.value,
+    });
+    if (!d.open || start !== revision) return;
+    stopAndEdit();
+    state.frames = frames;
+    state.disabled = state.disabled.filter((i) => i < frames.length);
+    if (state.disabled.length === frames.length) state.disabled = [];
+    state.columns = +v.columns.value;
+    state.outW = frames[0].width;
+    state.outH = frames[0].height;
+    state.size = "native";
+    commitFrames();
+    d.close();
+  });
+}
+function frameActions(anchor) {
+  popup(anchor, [
+    [
+      "frame",
+      "Inspect all frames",
+      async () => {
+        stop();
+        const { inspectFrames } = await import("./frame-inspection.js");
+        inspectFrames(state.frames, state.frameIndex, state.name, (i) =>
+          selectFrame(i, true),
+        );
+      },
+    ],
+    [
+      "adjust",
+      "Position frame",
+      () =>
+        editorDialog(
+          "Position this frame",
+          [
+            {
+              label: "Horizontal offset (px)",
+              value: 0,
+              min: -4096,
+              max: 4096,
+            },
+            { label: "Vertical offset (px)", value: 0, min: -4096, max: 4096 },
+          ],
+          (x, y) => {
+            stopAndEdit();
+            const old = state.frames[state.frameIndex],
+              f = canvas(old.width, old.height);
+            f.getContext("2d").drawImage(old, x, y);
+            state.frames[state.frameIndex] = f;
+            commitFrames();
+          },
+        ),
+    ],
+    ["copy", "Duplicate frame", duplicateFrame],
+    [
+      "clear",
+      state.disabled.includes(state.frameIndex)
+        ? "Include frame"
+        : "Exclude frame",
+      disableFrame,
+    ],
+    [
+      "crop",
+      "Set active frame range",
+      () =>
+        editorDialog(
+          "Set active frame range",
+          [
+            {
+              label: "First frame",
+              value: 1,
+              min: 1,
+              max: state.frames.length,
+            },
+            {
+              label: "Last frame",
+              value: state.frames.length,
+              min: 1,
+              max: state.frames.length,
+            },
+          ],
+          (a, b) => {
+            if (a > b) throw Error("The last frame must follow the first.");
+            stopAndEdit();
+            state.disabled = state.frames
+              .map((_, i) => i)
+              .filter((i) => i < a - 1 || i > b - 1);
+            state.frameIndex = a - 1;
+            changed();
+          },
+        ),
+    ],
+    [
+      "eye",
+      "Include all frames",
+      () => {
+        stopAndEdit();
+        state.disabled = [];
+        changed();
+      },
+    ],
+    [
+      "download",
+      "Download this PNG",
+      async () => {
+        const { canvasBlob, downloadBlob, safeName } = await import(
+          "./pipeline.js"
+        );
+        downloadBlob(
+          await canvasBlob(state.frames[state.frameIndex]),
+          safeName(state.name) + "-" + pad(state.frameIndex + 1) + ".png",
+        );
+      },
+    ],
+    ["trash", "Delete frame", removeFrame],
+  ]);
+}
+function help() {
+  dialog(
+    "Studio guide",
+    "<p>Import your base image or a downloaded Google Flow clip. For video, choose the time range and sampling rate. Open Background &amp; processing to remove the background and align the frames, then export your sheet.</p><p>Sprite Analyzer opens the current animation. It also accepts existing sheets for frame detection, alignment and hitbox editing. True Pixel converts artwork and clips to a fixed pixel resolution and shared palette.</p><dl><dt>Play or pause</dt><dd><kbd>Space</kbd></dd><dt>Step through frames</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl / ⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl / ⌘ Shift Z</kbd></dd><dt>Frame actions</dt><dd><kbd>Right-click</kbd></dd><dt>Reorder frames</dt><dd><kbd>Drag</kbd></dd></dl>",
+  );
+}
+const routes = {
+  auto: {
+    page: "auto-page",
+    link: "auto-link",
+    name: "Auto Sprite",
+    hash: "#auto-sprite",
+  },
+  analyzer: {
+    page: "analyzer-page",
+    link: "analyzer-link",
+    name: "Sprite Analyzer",
+    hash: "#sprite-analyzer",
+  },
+  pixel: {
+    page: "true-pixel-page",
+    link: "pixel-link",
+    name: "True Pixel",
+    hash: "#true-pixel",
+  },
+};
+const fromHash = () =>
+  Object.keys(routes).find((key) => routes[key].hash === location.hash) ||
+  "auto";
+async function switchTool(tool, transfer = false) {
+  currentTool = tool;
+  closePopup();
+  stop();
+  for (const [key, route] of Object.entries(routes)) {
+    const active = key === tool;
+    $(route.page).hidden = !active;
+    $(route.link).classList.toggle("active", active);
+    if (active) $(route.link).setAttribute("aria-current", "page");
+    else $(route.link).removeAttribute("aria-current");
+  }
+  if (tool !== "analyzer") analyzer?.onHide?.();
+  if (tool !== "pixel") truePixel?.onHide?.();
+  document.title = routes[tool].name + " · Sprite Foundry";
+  if (location.hash !== routes[tool].hash)
+    window.history.replaceState(null, "", routes[tool].hash);
+  if (tool === "analyzer") {
+    const existing = !!analyzerMount;
+    if (!existing)
+      analyzerMount = import("./analyzer.js")
+        .then(({ mountAnalyzer }) => mountAnalyzer($("analyzer-page"), studio))
+        .catch((e) => {
+          analyzerMount = null;
+          throw e;
+        });
+    analyzer = await analyzerMount;
+    if (Array.isArray(transfer)) await analyzer.importClips(transfer);
+    else if (existing && transfer) await analyzer.importStudio();
+  } else if (tool === "pixel") {
+    const existing = !!truePixelMount;
+    if (!existing)
+      truePixelMount = import("./true-pixel.js")
+        .then(({ mountTruePixel }) =>
+          mountTruePixel($("true-pixel-page"), studio),
+        )
+        .catch((e) => {
+          truePixelMount = null;
+          throw e;
+        });
+    truePixel = await truePixelMount;
+    if (existing && transfer) await truePixel?.importStudio?.();
+    else if (existing) truePixel?.refresh?.();
+  } else requestAnimationFrame(draw);
+}
+let sceneX = 0,
+  dragStart = null;
+$("stage").addEventListener("pointerdown", (e) => {
+  if (view !== "scene" || e.target.closest("button")) return;
+  dragStart = { x: e.clientX, start: sceneX };
+  $("stage").setPointerCapture(e.pointerId);
+});
+$("stage").addEventListener("pointermove", (e) => {
+  if (dragStart) {
+    sceneX = clamp(
+      dragStart.start + e.clientX - dragStart.x,
+      -$("stage").clientWidth * 0.4,
+      $("stage").clientWidth * 0.4,
+    );
+    draw();
+  }
+});
+$("stage").addEventListener("pointerup", () => (dragStart = null));
+$("stage").addEventListener("pointercancel", () => (dragStart = null));
+bind("import", () => processing("openImportDialog"));
+bind("replace-source", () => processing("openImportDialog"));
+bind("import-animation", () => processing("openImportDialog"));
+bind("export", () => processing("openExportDialog"));
+bind("process", () => processing("openProcessingDialog"));
+bind("library", () => processing("openLibraryDialog"));
+bind("prompts", () => openGeneration());
+bind("help", help);
+bind("shortcut-help", help);
+bind("play", play);
+bind("prev", () => {
+  stop();
+  step(-1);
+});
+bind("next", () => {
+  stop();
+  step(1);
+});
+bind("undo", () => travel(false));
+bind("redo", () => travel(true));
+bind("frame-more", () => frameActions($("frame-more")));
+bind("setup-more", () =>
+  popup($("setup-more"), [
+    ["spark", "Prepare creation prompts", () => openGeneration()],
+    ["layers", "Attach keyed sheet", attachSheet],
+    [
+      "crop",
+      "Adjust canvas",
+      async () => {
+        const { sizeCanvas } = await import("./canvas-setup.js");
+        sizeCanvas(
+          state.frames,
+          state.frameIndex,
+          (frames) => {
+            stopAndEdit();
+            state.frames = frames;
+            state.outW = frames[0].width;
+            state.outH = frames[0].height;
+            state.size = "native";
+            commitFrames();
+          },
+          notify,
+        );
+      },
+    ],
+    [
+      "pencil",
+      "Rename animation",
+      () =>
+        editorDialog(
+          "Rename animation",
+          [
+            {
+              label: "Animation name",
+              value: state.name,
+              type: "text",
+              max: 100,
+            },
+          ],
+          (name) => {
+            if (!name) throw Error("Enter a name.");
+            history();
+            state.name = name;
+            changed();
+          },
+        ),
+    ],
+    ["library", "Open asset library", () => processing("openLibraryDialog")],
+    ["analyzer", "Send to Sprite Analyzer", () => switchTool("analyzer", true)],
+    ["grid", "Convert in True Pixel", () => switchTool("pixel", true)],
+  ]),
+);
+for (const mode of ["sprite", "sheet", "scene"])
+  bind("view-" + mode, () => {
+    view = mode;
+    draw();
+  });
+bind("grid", () => {
+  grid = !grid;
+  $("grid").setAttribute("aria-pressed", grid);
+  draw();
+});
+bind("zoom-level", () => {
+  zoom = defaultZoom();
+  draw();
+});
+for (const [id, dir] of [
+  ["zoom-in", 1],
+  ["zoom-out", -1],
+])
+  bind(id, () => {
+    zoom = clamp(zoom * (dir > 0 ? 1.25 : 0.8), 0.02, 32);
+    draw();
+  });
+bind("expand", async () => {
+  if (document.fullscreenElement) await document.exitFullscreen();
+  else if ($("preview").classList.contains("expanded"))
+    $("preview").classList.remove("expanded");
+  else {
+    try {
+      await $("preview").requestFullscreen();
+    } catch {
+      $("preview").classList.add("expanded");
+    }
+  }
+  requestAnimationFrame(draw);
+});
+new ResizeObserver(() => {
+  if (currentTool === "auto") draw();
+}).observe($("stage"));
+$("motion").addEventListener("change", safeRun(settingsChanged));
+$("frame-count").addEventListener("change", safeRun(settingsChanged));
+$("size").addEventListener(
+  "change",
+  safeRun(() => {
+    if ($("size").value !== "custom") return settingsChanged();
+    $("size").value = state.size;
+    editorDialog(
+      "Custom frame size",
+      [
+        { label: "Width (px)", value: state.outW, min: 1, max: 4096 },
+        { label: "Height (px)", value: state.outH, min: 1, max: 4096 },
+      ],
+      (w, h) =>
+        applySettings(state.motion, state.frames.length, "custom", w, h),
+    );
+  }),
+);
+$("fps").addEventListener("change", () => {
+  const fps = clamp(Number($("fps").value) || 8, 0.1, 120);
+  history();
+  state.fps = fps;
+  changed();
+});
+$("loop").addEventListener("change", () => {
+  history();
+  state.loop = $("loop").checked;
+  changed();
+});
+const strip = $("frame-strip");
+strip.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-index]");
+  if (b) {
+    stop();
+    selectFrame(+b.dataset.index);
+  }
+});
+strip.addEventListener("contextmenu", (e) => {
+  const b = e.target.closest("[data-index]");
+  if (b) {
+    e.preventDefault();
+    stop();
+    selectFrame(+b.dataset.index);
+    frameActions(b);
+  }
+});
+strip.addEventListener("dragstart", (e) => {
+  const b = e.target.closest("[data-index]");
+  if (b) {
+    e.dataTransfer.setData("text/x-sprite-frame", b.dataset.index);
+    e.dataTransfer.effectAllowed = "move";
+  }
+});
+strip.addEventListener("dragover", (e) => {
+  if (e.dataTransfer.types.includes("text/x-sprite-frame")) e.preventDefault();
+});
+strip.addEventListener("drop", (e) => {
+  const v = e.dataTransfer.getData("text/x-sprite-frame"),
+    b = e.target.closest("[data-index]");
+  if (v !== "" && b) {
+    e.preventDefault();
+    reorder(+v, +b.dataset.index);
+  }
+});
+let dragDepth = 0;
+for (const ev of ["dragenter", "dragover", "dragleave", "drop"])
+  $("auto-page").addEventListener(
+    ev,
+    safeRun((e) => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      if (ev === "dragenter") dragDepth++;
+      if (ev === "dragleave") dragDepth = Math.max(0, dragDepth - 1);
+      if (ev === "drop") {
+        dragDepth = 0;
+        document.body.classList.remove("drop-active");
+        return processing("openImportDialog", Array.from(e.dataTransfer.files));
+      }
+      document.body.classList.toggle("drop-active", dragDepth > 0);
+    }),
+  );
+document.addEventListener("pointerdown", (e) => {
+  if (popover && !popover.contains(e.target)) closePopup();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closePopup();
+    $("preview").classList.remove("expanded");
+    return;
+  }
+  if (
+    currentTool !== "auto" ||
+    document.querySelector("dialog[open]") ||
+    e.target.closest("input,select,textarea,[contenteditable]") ||
+    !ready
+  )
+    return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    travel(e.shiftKey);
+    return;
+  }
+  if (e.code === "Space" && !e.target.closest("button,a")) {
+    e.preventDefault();
+    play();
+  }
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault();
+    stop();
+    step(e.key === "ArrowLeft" ? -1 : 1);
+  }
+});
+window.addEventListener(
+  "hashchange",
+  safeRun(() => switchTool(fromHash())),
+);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stop();
+});
+async function init() {
+  let record;
+  try {
+    record = await readSession();
+  } catch {}
+  if (record?.frames?.length && record?.sources?.length)
+    state = { ...state, ...record };
+  else {
+    const img = new Image();
+    img.src = "./assets/ember-fox.png";
+    await img.decode();
+    const f = canvas(img.width, img.height);
+    f.getContext("2d").drawImage(img, 0, 0);
+    state.sources = [f];
+    state.frames = makeAnimation([f], "idle", 8, 128, 128, true);
+  }
+  ready = true;
+  zoom = defaultZoom();
+  renderAll();
+  if (record) $("storage-status").textContent = "Saved on this device";
+  await switchTool(fromHash());
+}
+init().catch((e) => {
+  console.error(e);
+  notify("The studio could not open the saved workspace. " + e.message);
+});

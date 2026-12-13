@@ -1,0 +1,7 @@
+Audio encoding uses the LAME MP3 encoder and its JavaScript port.
+LAME Project — https://lame.sourceforge.io/
+JavaScript port — https://github.com/zhuker/lamejs
+ES module distribution — @breezystack/lamejs 1.2.7
+Upstream source — https://github.com/shijinyu/lamejs
+Module — https://registry.npmjs.org/@breezystack/lamejs/-/lamejs-1.2.7.tgz
+The distributed ES module is unmodified. The package license and LGPL are included alongside it.
