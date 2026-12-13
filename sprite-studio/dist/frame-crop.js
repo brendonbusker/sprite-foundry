@@ -1,6 +1,5 @@
-import { newCanvas } from "./pipeline.js";
-
-const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+import { newCanvas, alphaBounds } from "./pipeline.js";
+import { clamp, attachBackdropClose } from "./shared/dom.js";
 const fullRect = ({ width, height }) => ({ x: 0, y: 0, width, height });
 const keys = ["x", "y", "width", "height"];
 const handles = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
@@ -58,13 +57,13 @@ export function openFrameCrop({ frames, index = 0, onApply }) {
   const d = document.createElement("dialog");
   d.className = "px-dialog fc-dialog";
   d.setAttribute("aria-label", "Crop frames");
-  d.innerHTML = `<header class="px-heading"><h2>Crop frames</h2><span class="fc-meta">Frame ${index + 1} of ${sources.length} · ${frame.width} × ${frame.height} px</span></header>
+  d.innerHTML = `<header class="px-heading"><div><h2>Crop frames</h2><span class="fc-meta">Frame ${index + 1} of ${sources.length} · ${frame.width} × ${frame.height} px</span></div><button type="button" class="px-x" data-crop-cancel aria-label="Close"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m6 6 12 12m0-12L6 18"/></svg></button></header>
     <form class="px-form" novalidate><div class="px-body">
       <div class="fc-stage"><div class="fc-image checkers" tabindex="0" role="group" aria-label="Crop selection. Use the arrow keys to move by one pixel, or hold Shift to move by ten.">
         <canvas aria-label="Source frame"></canvas><div class="fc-mask"><span></span></div>
         <div class="fc-selection">${handles.map((h) => `<i aria-hidden="true" data-handle="${h}"></i>`).join("")}</div>
       </div></div>
-      <div class="fc-tools"><p>Drag to select. Drag inside to move or use the handles to resize.</p><button type="button" class="px-button" data-crop-reset>Reset</button></div>
+      <div class="fc-tools"><p>Drag to select. Drag inside to move or use the handles to resize.</p><div class="fc-tool-btns"><button type="button" class="px-button" data-crop-fit title="Snap crop box to visible sprite pixels">Fit to sprite</button><button type="button" class="px-button" data-crop-reset>Reset</button></div></div>
       <div class="fc-fields">${keys.map((k, i) => `<label class="px-field"><span>${["X", "Y", "Width", "Height"][i]}</span><input name="${k}" type="number" step="1" inputmode="numeric" aria-label="Crop ${k} in pixels"></label>`).join("")}</div>
       <label class="px-field"><span>Apply to</span><select name="scope"><option value="current">Current frame (${index + 1} of ${sources.length})</option><option value="all">Whole clip (${sources.length} ${sources.length === 1 ? "frame" : "frames"})</option></select></label>
       <p class="fc-note" data-mixed hidden>Frames with different sizes use the same relative crop area.</p>
@@ -123,11 +122,21 @@ export function openFrameCrop({ frames, index = 0, onApply }) {
   form.addEventListener("focusout", (e) => {
     if (keys.includes(e.target.name)) setField(e.target, true);
   });
+  q("[data-crop-fit]").onclick = () => {
+    const b = alphaBounds(frame);
+    if (b) {
+      rect = { x: b.x, y: b.y, width: b.w, height: b.h };
+      render();
+    }
+  };
   q("[data-crop-reset]").onclick = () => {
     rect = fullRect(frame);
     render();
   };
-  q("[data-crop-cancel]").onclick = () => d.close();
+  d.querySelectorAll("[data-crop-cancel]").forEach(
+    (b) => (b.onclick = () => !busy && d.close()),
+  );
+  attachBackdropClose(d, () => !busy);
   const fit = () => {
     const scale = Math.min(
       (stage.clientWidth - 28) / frame.width,

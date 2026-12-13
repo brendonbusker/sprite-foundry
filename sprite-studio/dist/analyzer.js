@@ -1,721 +1,40 @@
 import { zipSync, strToU8 } from "./vendor/fflate.js";
-const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
-const num = (v, fallback = 0) => (Number.isFinite(+v) ? +v : fallback);
-const safe = (v) =>
-  String(v ?? "").replace(
-    /[&<>"']/g,
-    (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        c
-      ],
-  );
-const slug = (v) =>
-  (
-    String(v)
-      .trim()
-      .replace(/[^\p{L}\p{N} ._-]+/gu, "-")
-      .replace(/^\.+|[. ]+$/g, "") || "sprite"
-  ).slice(0, 96);
-const span = (n) => Array.from({ length: n }, (_, i) => i);
-const sorted = (a) => [...new Set(a)].sort((x, y) => x - y);
-function canvas(w, h) {
-  const c = document.createElement("canvas");
-  c.width = w;
-  c.height = h;
-  return c;
-}
-function ctx(c) {
-  const x = c.getContext("2d", { willReadFrequently: true });
-  x.imageSmoothingEnabled = false;
-  return x;
-}
-function frameRect(s, i) {
-  const { cols, rows, mx, my, gx, gy } = s.grid,
-    col = i % cols,
-    row = Math.floor(i / cols);
-  const w = s.image.width - 2 * mx - (cols - 1) * gx,
-    h = s.image.height - 2 * my - (rows - 1) * gy;
-  const left = Math.floor((col * w) / cols),
-    top = Math.floor((row * h) / rows);
-  return {
-    x: mx + left + col * gx,
-    y: my + top + row * gy,
-    w: Math.floor(((col + 1) * w) / cols) - left,
-    h: Math.floor(((row + 1) * h) / rows) - top,
-  };
-}
-function layout(image, cols, rows, extras = {}) {
-  cols = clamp(Math.round(cols) || 1, 1, Math.min(256, image.width));
-  rows = clamp(Math.round(rows) || 1, 1, Math.min(256, image.height));
-  const mx = clamp(
-      Math.floor(num(extras.mx)),
-      0,
-      Math.floor((image.width - cols) / 2),
-    ),
-    my = clamp(
-      Math.floor(num(extras.my)),
-      0,
-      Math.floor((image.height - rows) / 2),
-    );
-  return {
-    cols,
-    rows,
-    mx,
-    my,
-    gx: clamp(
-      Math.floor(num(extras.gx)),
-      0,
-      Math.floor((image.width - 2 * mx - cols) / Math.max(1, cols - 1)),
-    ),
-    gy: clamp(
-      Math.floor(num(extras.gy)),
-      0,
-      Math.floor((image.height - 2 * my - rows) / Math.max(1, rows - 1)),
-    ),
-  };
-}
-function silhouette(img) {
-  const { width: w, height: h, data: p } = img,
-    cols = new Uint32Array(w),
-    rows = new Uint32Array(h);
-  const corners = [0, w - 1, (h - 1) * w, w * h - 1].map((i) =>
-    Array.from(p.slice(i * 4, i * 4 + 4)),
-  );
-  const bg = corners[0],
-    similar = (i, c) =>
-      Math.abs(p[i] - c[0]) +
-        Math.abs(p[i + 1] - c[1]) +
-        Math.abs(p[i + 2] - c[2]) <
-      22;
-  const opaqueBg = corners.every(
-    (c) => c[3] > 245 && c.slice(0, 3).every((n, i) => Math.abs(n - bg[i]) < 6),
-  );
-  function visible(i) {
-    return p[i + 3] > 12 && !(opaqueBg && similar(i, bg));
-  }
-  for (let y = 0, i = 0; y < h; y++)
-    for (let x = 0; x < w; x++, i += 4)
-      if (visible(i)) {
-        cols[x]++;
-        rows[y]++;
-      }
-  return { cols, rows, visible };
-}
-function detectAxis(proj) {
-  const runs = [];
-  let start = -1;
-  for (let i = 0; i <= proj.length; i++) {
-    if (proj[i] && start === -1) start = i;
-    if (!proj[i] && start !== -1) {
-      runs.push([start, i - 1]);
-      start = -1;
-    }
-  }
-  if (runs.length < 2) return 1;
-  // Recover repeated cell boundaries from transparent gutters. Requiring content
-  // in both neighboring cells avoids treating outer padding as extra frames.
-  let best = 1,
-    score = 0;
-  const max = Math.min(256, Math.floor(proj.length / 2), runs.length * 2);
-  for (let n = 2; n <= max; n++) {
-    const step = proj.length / n;
-    let complete = 0,
-      inner = 0,
-      cut = 0;
-    for (let k = 0; k < n; k++) {
-      const l = Math.floor(k * step),
-        r = Math.floor((k + 1) * step);
-      if (k && proj[l] && proj[l - 1]) cut++;
-      let amount = 0;
-      for (let i = l; i < r; i++) if (proj[i]) amount++;
-      if (amount) complete++;
-      if (amount && proj[Math.min(r - 1, Math.floor((l + r) / 2))]) inner++;
-    }
-    if (cut || complete < 2 || complete / n < 0.6) continue;
-    const quality =
-      (complete + inner * 0.4) / n +
-      Math.log2(complete) * 0.16 -
-      (n - complete) / n;
-    if (quality > score) {
-      best = n;
-      score = quality;
-    }
-  }
-  if (best === 1 && runs.length <= 256) {
-    const centers = runs.map(([a, b]) => (a + b) / 2),
-      deltas = centers.slice(1).map((c, i) => c - centers[i]),
-      pitch = deltas.reduce((a, b) => a + b) / deltas.length;
-    if (
-      deltas.every((v) => Math.abs(v - pitch) < pitch * 0.18) &&
-      Math.abs(proj.length / pitch - runs.length) < 0.45
-    )
-      best = runs.length;
-  }
-  return best;
-}
-function analyze(s, manual = null, all = false) {
-  const c = s.image,
-    img = ctx(c).getImageData(0, 0, c.width, c.height),
-    sig = silhouette(img);
-  let cols, rows;
-  if (manual) {
-    cols = manual.cols;
-    rows = manual.rows;
-  } else {
-    cols = detectAxis(sig.cols);
-    rows = detectAxis(sig.rows);
-    if (
-      cols === 1 &&
-      rows === 1 &&
-      sig.cols.every(Boolean) &&
-      sig.rows.every(Boolean)
-    ) {
-      if (c.width % c.height === 0) cols = c.width / c.height;
-      else if (c.height % c.width === 0) rows = c.height / c.width;
-    }
-  }
-  s.grid = layout(c, cols, rows, manual || {});
-  const n = s.grid.cols * s.grid.rows;
-  s.bounds = new Array(n);
-  s.selected = [];
-  for (let i = 0; i < n; i++) {
-    const r = frameRect(s, i);
-    let l = r.w,
-      t = r.h,
-      h = -1,
-      b = -1;
-    for (let y = 0; y < r.h; y++)
-      for (let x = 0; x < r.w; x++) {
-        if (sig.visible(4 * ((r.y + y) * c.width + r.x + x))) {
-          l = Math.min(l, x);
-          h = Math.max(h, x);
-          t = Math.min(t, y);
-          b = Math.max(b, y);
-        }
-      }
-    s.bounds[i] = h >= 0 ? { x: l, y: t, w: h - l + 1, h: b - t + 1 } : null;
-    if (all || h >= 0) s.selected.push(i);
-  }
-  s.sections = [];
-  s.offsets = {};
-  s.boxes = {};
-  s.active = s.selected[0] ?? 0;
-  s.autoAxis = null;
-  s.ow = 0;
-  s.oh = 0;
-}
-function makeSheet(image, name, grid) {
-  const s = {
-    id: crypto.randomUUID(),
-    name,
-    original: name,
-    image,
-    fps: 10,
-    linked: true,
-    mode: "loop",
-    quality: "hd",
-    guide: false,
-    previewZoom: 1,
-    previewSize: 190,
-  };
-  analyze(s, grid, !!grid);
-  return s;
-}
-function rendered(s, i, w = 0, h = 0) {
-  const r = frameRect(s, i),
-    o = s.offsets[i] || { x: 0, y: 0 },
-    c = canvas(w || r.w, h || r.h),
-    x = ctx(c);
-  x.scale(c.width / r.w, c.height / r.h);
-  x.drawImage(s.image, r.x, r.y, r.w, r.h, o.x, o.y, r.w, r.h);
-  return c;
-}
-function packedImages(frames, desiredCols = 0) {
-  if (!frames.length) throw Error("Select frames to create a sheet.");
-  const w = Math.max(...frames.map((f) => f.width)),
-    h = Math.max(...frames.map((f) => f.height));
-  const cols =
-    desiredCols ||
-    Math.max(
-      1,
-      Math.min(frames.length, Math.ceil(Math.sqrt((frames.length * h) / w))),
-    );
-  const rows = Math.ceil(frames.length / cols);
-  ensureArea(w * cols, h * rows);
-  const c = canvas(w * cols, h * rows),
-    x = ctx(c);
-  frames.forEach((f, i) =>
-    x.drawImage(
-      f,
-      (i % cols) * w + Math.floor((w - f.width) / 2),
-      Math.floor(i / cols) * h + Math.floor((h - f.height) / 2),
-    ),
-  );
-  return { image: c, cols, rows, w, h };
-}
-function ensureArea(w, h) {
-  if (!w || !h || w > 32767 || h > 32767 || w * h > 40000000)
-    throw Error(
-      "The sheet is too large for a browser canvas. Reduce the frame size or selection.",
-    );
-}
-async function readImage(blob) {
-  const url = URL.createObjectURL(blob);
-  try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    ensureArea(img.width, img.height);
-    const c = canvas(img.width, img.height);
-    ctx(c).drawImage(img, 0, 0);
-    return c;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-function png(c) {
-  return new Promise((ok, fail) =>
-    c.toBlob(
-      (b) => (b ? ok(b) : fail(Error("Could not encode this PNG."))),
-      "image/png",
-    ),
-  );
-}
-function download(blob, name) {
-  const a = document.createElement("a"),
-    url = URL.createObjectURL(blob);
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-}
-const toJSON = (obj) => JSON.stringify(obj, null, 2);
-const jsonBlob = (obj) => new Blob([toJSON(obj)], { type: "application/json" });
-function config(s) {
-  const {
-    name,
-    original,
-    grid,
-    selected,
-    active,
-    autoAxis,
-    sections,
-    offsets,
-    boxes,
-    fps,
-    linked,
-    ow,
-    oh,
-    mode,
-    guide,
-    quality,
-    previewZoom,
-    previewSize,
-  } = s;
-  return structuredClone({
-    name,
-    original,
-    grid,
-    selected,
-    active,
-    autoAxis,
-    sections,
-    offsets,
-    boxes,
-    fps,
-    linked,
-    ow,
-    oh,
-    mode,
-    guide,
-    quality,
-    previewZoom,
-    previewSize,
-  });
-}
-function applyConfig(s, c) {
-  analyze(s, c.grid, true);
-  const n = s.grid.cols * s.grid.rows,
-    valid = (i) => Number.isInteger(i) && i >= 0 && i < n;
-  Object.assign(s, c, {
-    grid: s.grid,
-    selected: c.selected.filter(valid),
-    sections: c.sections
-      .map((a) => ({ ...a, frames: a.frames.filter(valid) }))
-      .filter((a) => a.frames.length),
-    boxes: Object.fromEntries(
-      Object.entries(c.boxes).filter(([i]) => valid(+i)),
-    ),
-    offsets: Object.fromEntries(
-      Object.entries(c.offsets).filter(([i]) => valid(+i)),
-    ),
-    active: valid(c.active) ? c.active : 0,
-  });
-}
-function projectCheck(ok, detail) {
-  if (!ok) throw Error("Invalid Sprite Analyzer project. " + detail);
-}
-function projectNumber(v, low = -Infinity, high = Infinity, integer = false) {
-  projectCheck(
-    Number.isFinite(v) &&
-      v >= low &&
-      v <= high &&
-      (!integer || Number.isSafeInteger(v)),
-    "A numeric setting is outside its supported range.",
-  );
-  return v;
-}
-function projectOption(v, choices) {
-  projectCheck(
-    choices.includes(v),
-    "An editor setting has an unsupported value.",
-  );
-  return v;
-}
-function projectRecord(v) {
-  projectCheck(
-    Object.prototype.toString.call(v) === "[object Object]",
-    "Expected a settings object.",
-  );
-  return v;
-}
-function projectText(v) {
-  projectCheck(typeof v === "string", "Expected a text field.");
-  return v;
-}
-function projectImage(v) {
-  const Canvas = v?.ownerDocument?.defaultView?.HTMLCanvasElement;
-  projectCheck(Canvas && v instanceof Canvas, "A sheet image is missing.");
-  ensureArea(v.width, v.height);
-  return v;
-}
-function projectIndices(v, count) {
-  projectCheck(Array.isArray(v), "Expected a list of frame or sheet indices.");
-  return v.map((i) => projectNumber(i, 0, count - 1, true));
-}
-function projectPoint(p = {}) {
-  projectRecord(p);
-  return { x: projectNumber(p.x ?? 0), y: projectNumber(p.y ?? 0) };
-}
-function prepareProjectSheet(entry) {
-  const image = projectImage(entry?.image);
-  const c = projectRecord(entry.config);
-  const g = projectRecord(c.grid);
-  const grid = layout(image, g.cols, g.rows, g);
-  for (const k of Object.keys(grid))
-    projectCheck(
-      grid[k] === (g[k] ?? 0),
-      "The sheet grid does not fit its image.",
-    );
-  const count = grid.cols * grid.rows;
-  const s = makeSheet(image, projectText(c.name), grid);
-  s.original = projectText(c.original ?? s.name);
-  s.active = projectNumber(c.active ?? 0, 0, count - 1, true);
-  s.selected = [...new Set(projectIndices(c.selected, count))];
-  s.fps = projectNumber(c.fps ?? s.fps, 0.1, 120);
-  s.mode = projectOption(c.mode ?? s.mode, [
-    "loop",
-    "once",
-    "pingpong",
-    "reverse",
-  ]);
-  s.ow = projectNumber(c.ow ?? 0, 0, 8192, true);
-  s.oh = projectNumber(c.oh ?? 0, 0, 8192, true);
-  s.linked = projectOption(c.linked ?? true, [true, false]);
-  s.autoAxis = projectOption(c.autoAxis ?? null, [null, "both", "x", "y"]);
-  s.guide = projectOption(c.guide ?? false, [true, false]);
-  s.quality = projectOption(c.quality ?? s.quality, ["hd", "fast"]);
-  s.previewZoom = projectNumber(c.previewZoom ?? 1, 0.12, 15);
-  s.previewSize = projectOption(c.previewSize ?? 190, [140, 190, 270]);
-
-  projectCheck(Array.isArray(c.sections), "Expected animation sections.");
-  const ids = new Set();
-  s.sections = c.sections.map((sec) => {
-    projectRecord(sec);
-    const id = projectText(sec.id);
-    projectCheck(
-      /^[\w-]+$/.test(id) && !ids.has(id),
-      "Animation section IDs must be distinct identifiers.",
-    );
-    ids.add(id);
-    const frames = projectIndices(sec.frames, count);
-    projectCheck(frames.length > 0, "An animation section has no frames.");
-    return {
-      id,
-      name: projectText(sec.name),
-      description: projectText(sec.description ?? ""),
-      role: projectOption(sec.role ?? "custom", [
-        "custom",
-        "start",
-        "middle",
-        "end",
-      ]),
-      fps: projectNumber(sec.fps ?? s.fps, 0.1, 120),
-      loop: projectOption(sec.loop ?? true, [true, false]),
-      pingpong: projectOption(sec.pingpong ?? false, [true, false]),
-      reverse: projectOption(sec.reverse ?? false, [true, false]),
-      frames,
-    };
-  });
-  for (const key of ["offsets", "boxes"]) {
-    for (const [index, v] of Object.entries(projectRecord(c[key] ?? {}))) {
-      projectCheck(
-        String(+index) === index,
-        "A frame setting has an invalid index.",
-      );
-      const i = projectNumber(+index, 0, count - 1, true);
-      projectRecord(v);
-      if (key === "offsets") {
-        s.offsets[i] = projectPoint(v);
-      } else {
-        const r = frameRect(s, i);
-        const x = projectNumber(v.x, 0, r.w - 1, true);
-        const y = projectNumber(v.y, 0, r.h - 1, true);
-        s.boxes[i] = {
-          x,
-          y,
-          w: projectNumber(v.w, 1, r.w - x, true),
-          h: projectNumber(v.h, 1, r.h - y, true),
-          type: projectText(v.type ?? "attack"),
-          damage: projectNumber(v.damage ?? 1),
-          kx: projectNumber(v.kx ?? 0),
-          ky: projectNumber(v.ky ?? 0),
-        };
-      }
-    }
-  }
-  if (entry.source != null) {
-    const link = projectRecord(entry.source);
-    projectCheck(
-      Array.isArray(link.frames) && link.frames.length > 0,
-      "A linked source has no frames.",
-    );
-    s.studioName = projectText(link.name);
-    s.studioFrames = link.frames.map(projectImage);
-  }
-  return s;
-}
-
-// Validate images and calculate silhouette bounds before replacing any live state.
-export function prepareAnalyzerProject(raw) {
-  if (raw == null) return null;
-  projectRecord(raw);
-  projectCheck(
-    raw.version === 1 && Array.isArray(raw.sheets),
-    "Unsupported workspace format.",
-  );
-  const sheets = raw.sheets.map(prepareProjectSheet);
-  const activeSheet = sheets.length
-    ? projectNumber(raw.activeSheet ?? 0, 0, sheets.length - 1, true)
-    : -1;
-  const active = sheets[activeSheet];
-  const activeSection = raw.activeSection ?? null;
-  projectCheck(
-    activeSection === null ||
-      active?.sections.some((sec) => sec.id === activeSection),
-    "The active animation section is missing.",
-  );
-  const v = projectRecord(raw.view ?? {});
-  projectCheck(Array.isArray(v.open ?? []), "Expected a list of open panels.");
-  const zoom =
-    typeof v.zoom === "number"
-      ? projectNumber(v.zoom, 0.025, 64)
-      : projectOption(v.zoom ?? "fit", ["fit", "width"]);
-  const view = {
-    tab: projectOption(v.tab ?? "animation", [
-      "animation",
-      "combat",
-      "playground",
-    ]),
-    filesTab: projectOption(v.filesTab ?? "files", ["files", "sets"]),
-    playPos: projectNumber(v.playPos ?? 0, 0, Infinity, true),
-    lastRange: active
-      ? clamp(
-          projectNumber(v.lastRange ?? active.active, 0, Infinity, true),
-          0,
-          active.grid.cols * active.grid.rows - 1,
-        )
-      : 0,
-    zoom,
-    combatZoom: projectNumber(v.combatZoom ?? 1, 0.2, 12),
-    previewPan: projectPoint(v.previewPan),
-    combatPan: projectPoint(v.combatPan),
-    scroll: projectPoint(v.scroll),
-    stagePos: projectNumber(v.stagePos ?? 0.5, 0.06, 0.94),
-    stageTop: projectNumber(v.stageTop ?? 0.7, 0.25, 0.89),
-    face: projectOption(v.face ?? 1, [-1, 1]),
-    block: projectOption(v.block ?? 0, [0, 1, 2, 3, 4, 8]),
-    colors: projectNumber(v.colors ?? 16, 2, 256, true),
-    exportKind: projectOption(v.exportKind ?? "atlas", [
-      "atlas",
-      "frames",
-      "everything",
-      "png",
-      "json",
-    ]),
-    exportScope: projectOption(v.exportScope ?? "current", ["current", "all"]),
-    leftWidth: projectNumber(v.leftWidth ?? 200, 150, 330),
-    rightWidth: projectNumber(v.rightWidth ?? 278, 224, 420),
-    open: (v.open ?? []).map(projectText),
-    axis: projectOption(v.axis ?? active?.autoAxis ?? "both", [
-      "both",
-      "x",
-      "y",
-    ]),
-  };
-  let undo = null;
-  if (raw.undo != null) {
-    const id = projectNumber(raw.undo.sheet, 0, sheets.length - 1, true);
-    const image = projectImage(raw.undo.image);
-    projectCheck(
-      image.width === sheets[id].image.width &&
-        image.height === sheets[id].image.height,
-      "The Pixel Snap undo image has the wrong size.",
-    );
-    undo = { id: sheets[id].id, image };
-  }
-  return {
-    sheets,
-    activeSheet,
-    activeSection,
-    multi: projectIndices(raw.multi ?? [], sheets.length),
-    view,
-    undo,
-  };
-}
-
-let db;
-function database() {
-  if (!db)
-    db = new Promise((ok, fail) => {
-      const r = indexedDB.open("sprite-studio-analyzer", 1);
-      r.onupgradeneeded = () =>
-        r.result.createObjectStore("sets", { keyPath: "name" });
-      r.onsuccess = () => ok(r.result);
-      r.onerror = () => fail(r.error);
-    });
-  return db;
-}
-async function storeAction(mode, op) {
-  const d = await database();
-  return new Promise((ok, fail) => {
-    const t = d.transaction("sets", mode),
-      r = op(t.objectStore("sets"));
-    t.oncomplete = () => ok(r.result);
-    t.onerror = () => fail(t.error);
-    t.onabort = () => fail(t.error || Error("Storage unavailable."));
-  });
-}
-function autoBlock(c) {
-  const { data } = ctx(c).getImageData(0, 0, c.width, c.height),
-    votes = new Map();
-  // Distances between repeated horizontal color transitions estimate the pixel pitch.
-  for (let y = 0; y < c.height; y += Math.max(1, Math.floor(c.height / 32))) {
-    let prev = 0;
-    for (let x = 1; x < c.width; x++) {
-      const i = 4 * (y * c.width + x);
-      if (
-        data[i + 3] &&
-        Math.abs(data[i] - data[i - 4]) +
-          Math.abs(data[i + 1] - data[i - 3]) +
-          Math.abs(data[i + 2] - data[i - 2]) >
-          32
-      ) {
-        const dx = x - prev;
-        if (dx <= 32) votes.set(dx, (votes.get(dx) || 0) + 1);
-        prev = x;
-      }
-    }
-  }
-  return clamp([...votes].sort((a, b) => b[1] - a[1])[0]?.[0] || 1, 1, 8);
-}
-function pixelSnap(c, block, count) {
-  block = block || autoBlock(c);
-  const small = canvas(Math.ceil(c.width / block), Math.ceil(c.height / block)),
-    sx = ctx(small);
-  sx.imageSmoothingEnabled = true;
-  sx.drawImage(c, 0, 0, small.width, small.height);
-  const img = sx.getImageData(0, 0, small.width, small.height),
-    p = img.data,
-    hist = new Map();
-  for (let i = 0; i < p.length; i += 4) {
-    if (p[i + 3] < 16) {
-      p[i + 3] = 0;
-      continue;
-    }
-    const k = (p[i] >> 3) * 1024 + (p[i + 1] >> 3) * 32 + (p[i + 2] >> 3);
-    let a = hist.get(k);
-    if (!a) {
-      a = [0, 0, 0, 0];
-      hist.set(k, a);
-    }
-    for (let j = 0; j < 3; j++) a[j] += p[i + j];
-    a[3]++;
-  }
-  let boxes = [
-    [...hist.entries()].map(([key, a]) => ({
-      key,
-      c: a.slice(0, 3).map((v) => v / a[3]),
-      n: a[3],
-    })),
-  ].filter((b) => b.length);
-  function splitScore(box) {
-    const lo = [255, 255, 255],
-      hi = [0, 0, 0];
-    let total = 0;
-    for (const a of box) {
-      total += a.n;
-      for (let j = 0; j < 3; j++) {
-        lo[j] = Math.min(lo[j], a.c[j]);
-        hi[j] = Math.max(hi[j], a.c[j]);
-      }
-    }
-    const ranges = hi.map((v, j) => v - lo[j]);
-    const max = Math.max(...ranges);
-    return { axis: ranges.indexOf(max), value: max * Math.sqrt(total), total };
-  }
-  while (boxes.length < count) {
-    let bi = -1,
-      pick = { value: 0 };
-    boxes.forEach((b, i) => {
-      if (b.length > 1) {
-        const q = splitScore(b);
-        if (q.value > pick.value) {
-          bi = i;
-          pick = q;
-        }
-      }
-    });
-    if (bi < 0) break;
-    const b = boxes[bi].sort((a, z) => a.c[pick.axis] - z.c[pick.axis]);
-    let j = 0,
-      sum = 0;
-    while (j < b.length - 1 && sum < pick.total / 2) sum += b[j++].n;
-    boxes.splice(bi, 1, b.slice(0, j), b.slice(j));
-  }
-  const palette = new Map();
-  for (const b of boxes) {
-    const a = [0, 0, 0];
-    let total = 0;
-    for (const k of b) {
-      total += k.n;
-      for (let j = 0; j < 3; j++) a[j] += k.c[j] * k.n;
-    }
-    const color = a.map((v) => Math.round(v / total));
-    for (const k of b) palette.set(k.key, color);
-  }
-  for (let i = 0; i < p.length; i += 4) {
-    if (!p[i + 3]) continue;
-    const a = palette.get(
-      (p[i] >> 3) * 1024 + (p[i + 1] >> 3) * 32 + (p[i + 2] >> 3),
-    );
-    for (let j = 0; j < 3; j++) p[i + j] = a[j];
-  }
-  sx.putImageData(img, 0, 0);
-  const out = canvas(c.width, c.height);
-  ctx(out).drawImage(small, 0, 0, small.width * block, small.height * block);
-  return { out, block, colors: boxes.length };
-}
+import {
+  clamp,
+  escapeHtml as safe,
+  safeName as slug,
+  canvasBlob as png,
+  downloadBlob as download,
+  attachBackdropClose,
+  confirmDialog,
+} from "./shared/dom.js";
+import {
+  num,
+  span,
+  sorted,
+  canvas,
+  ctx,
+  frameRect,
+  analyze,
+  makeSheet,
+  rendered,
+  packedImages,
+  readImage,
+  config,
+  applyConfig,
+  prepareAnalyzerProject,
+  pixelSnap,
+} from "./analyzer-engine.js";
+import {
+  storeAction,
+  toJSON,
+  jsonBlob,
+  archiveNames,
+  bundleConfig,
+  integration,
+  playbackSource,
+} from "./analyzer-export.js";
+export { prepareAnalyzerProject };
 const icons = {
   upload: "M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5",
   grid: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z",
@@ -740,6 +59,8 @@ const icons = {
   minus: "M4 12h16",
   chev: "m6 9 6 6 6-6",
   edit: "m4 17 12-12 3 3L7 20H4zm10-10 3 3",
+  undo: "m9 4-5 5 5 5M4 9h10a6 6 0 0 1 0 12",
+  redo: "m15 4 5 5-5 5m5-5H10a6 6 0 0 0 0 12",
 };
 const icon = (k) =>
   `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[k] || ""}"/></svg>`;
@@ -754,134 +75,14 @@ const select = (label, key, value, options) =>
 const check = (key, label, on) =>
   `<label class="an-check"><input type="checkbox" data-v="${key}" ${on ? "checked" : ""}> ${label}</label>`;
 const panelTitle = (k, title) => `<h3>${icon(k)}${title}</h3>`;
-function archiveNames() {
-  const reserved = new Set(["manifest.json", "integration.txt", "playback.js"]);
-  return (name) => {
-    const original = slug(name);
-    let base = original,
-      number = 2;
-    const files = () =>
-      [".png", ".json", ".hitboxes.json"].map((ext) =>
-        (base + ext).toLowerCase(),
-      );
-    while (files().some((path) => reserved.has(path)))
-      base = original + "-" + number++;
-    files().forEach((path) => reserved.add(path));
-    return base;
-  };
-}
-function bundleConfig(s, base, draw = true) {
-  const ids = sorted([
-    ...s.selected,
-    ...s.sections.flatMap((a) => a.frames),
-    ...Object.keys(s.boxes).map(Number),
-  ]);
-  if (!ids.length) throw Error("Select at least one frame to export.");
-  const native = frameRect(s, 0),
-    w = s.ow || native.w,
-    h = s.oh || native.h;
-  const cols = Math.min(ids.length, s.grid.cols),
-    rows = Math.ceil(ids.length / cols);
-  ensureArea(w * cols, h * rows);
-  const image = draw ? canvas(w * cols, h * rows) : null,
-    x = draw ? ctx(image) : null,
-    map = new Map(ids.map((id, i) => [id, i]));
-  const hitboxes = [],
-    frames = ids.map((id, i) => {
-      const left = (i % cols) * w,
-        top = Math.floor(i / cols) * h;
-      if (draw) x.drawImage(rendered(s, id, w, h), left, top);
-      const b = s.boxes[id],
-        r = frameRect(s, id),
-        offset = s.offsets[id] || { x: 0, y: 0 };
-      if (b) {
-        const x = Math.floor(((b.x + offset.x) * w) / r.w),
-          y = Math.floor(((b.y + offset.y) * h) / r.h);
-        hitboxes.push({
-          ...b,
-          frame: i,
-          x,
-          y,
-          w: Math.ceil(((b.x + offset.x + b.w) * w) / r.w) - x,
-          h: Math.ceil(((b.y + offset.y + b.h) * h) / r.h) - y,
-        });
-      }
-      return { index: i, source: id, x: left, y: top, w, h };
-    });
-  const data = {
-    name: s.name,
-    image: base + ".png",
-    columns: cols,
-    rows,
-    frameWidth: w,
-    frameHeight: h,
-    fps: s.fps,
-    playback: s.mode,
-    selected: s.selected.map((i) => map.get(i)),
-    frames,
-    sections: s.sections.map((a) => ({
-      ...a,
-      frames: a.frames.map((i) => map.get(i)),
-    })),
-    ...(hitboxes.length ? { hitboxes: base + ".hitboxes.json" } : {}),
-  };
-  return { image, data, hitboxes };
-}
-function integration(data) {
-  return `Import the PNG sprite sheets and their matching JSON files. Treat frame indices as zero-based. Use each frame rectangle in atlas pixel coordinates and nearest-neighbor sampling. Play the selected sequence at its FPS. Each section specifies its frame order, FPS, reverse, ping-pong and loop settings. Attack rectangles use frame-local pixels from the top left and refer to the repacked frame index. Use the per-frame rectangle only while its frame is displayed.\n\n${toJSON(data)}`;
-}
-// This dependency-free browser player is shipped with exported atlases.
-function playbackSource() {
-  return `export async function loadSpriteAtlas(jsonURL) {
-  const base = new URL(jsonURL, document.baseURI);
-  const fetchJSON = async url => {
-    const response = await fetch(url);
-    if (!response.ok) throw Error("Cannot load " + url);
-    return response.json();
-  };
-  const sheet = await fetchJSON(base);
-  const image = new Image();
-  image.src = new URL(sheet.image, base).href;
-  await image.decode();
-  const boxes = sheet.hitboxData || (sheet.hitboxes ? await fetchJSON(new URL(sheet.hitboxes, base)) : []);
-  const hitboxes = new Map(boxes.map(box => [box.frame, box]));
-  return {
-    sheet, image,
-    draw(ctx, elapsedSeconds, x, y, sectionName = null, scale = 1) {
-      const section = sectionName && sheet.sections.find(s => s.name === sectionName);
-      const sequence = [...(section ? section.frames : sheet.selected)];
-      if (!sequence.length) return null;
-      if (section ? section.reverse : sheet.playback === "reverse") sequence.reverse();
-      if ((section ? section.pingpong : sheet.playback === "pingpong") && sequence.length > 2) {
-        sequence.push(...sequence.slice(1, -1).reverse());
-      }
-      const step = Math.max(0, Math.floor(elapsedSeconds * (section ? section.fps : sheet.fps)));
-      const loop = section ? section.loop : sheet.playback !== "once";
-      const index = sequence[loop ? step % sequence.length : Math.min(step, sequence.length - 1)];
-      const frame = sheet.frames[index];
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(image, frame.x, frame.y, frame.w, frame.h, x, y, frame.w * scale, frame.h * scale);
-      return {frame: index, hitbox: hitboxes.get(index) || null};
-    }
-  };
-}
-
-export async function loadSpriteSet(manifestURL) {
-  const url = new URL(manifestURL, document.baseURI);
-  const response = await fetch(url);
-  if (!response.ok) throw Error("Cannot load " + url);
-  const manifest = await response.json();
-  const result = [];
-  for (const sheet of manifest.sheets) {
-    const atlasName = sheet.image.replace(/\\.png$/i, ".json");
-    result.push(await loadSpriteAtlas(new URL(atlasName, url)));
-  }
-  return result;
-}
-`;
-}
 export function mountAnalyzer(root, studio, { project = null } = {}) {
+  if (root._analyzer) return root._analyzer;
   root.classList.add("analyzer");
+  const appHost = document.createElement("div");
+  appHost.className = "an-app";
+  const dialogHost = document.createElement("div");
+  dialogHost.className = "an-dialogs";
+  root.replaceChildren(appHost, dialogHost);
   const sheets = [],
     multi = new Set(),
     keys = new Set();
@@ -918,11 +119,76 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     undoSnap = null,
     exportKind = "atlas",
     exportScope = "current",
-    leftWidth = 200,
-    rightWidth = 278,
+    leftWidth = 228,
+    rightWidth = 286,
     saveBusy = false;
+  const historyMap = new WeakMap();
+  function sheetHistory(s) {
+    if (!s) return { undo: [], redo: [] };
+    let h = historyMap.get(s);
+    if (!h) {
+      h = { undo: [], redo: [] };
+      historyMap.set(s, h);
+    }
+    return h;
+  }
+  function snapshotSheet(s, label = "Edit") {
+    return { config: config(s), image: s.image, sectionId, label };
+  }
+  function recordHistory(s, label = "Edit") {
+    if (!s) return;
+    const h = sheetHistory(s);
+    h.undo.push(snapshotSheet(s, label));
+    if (h.undo.length > 32) h.undo.shift();
+    h.redo.length = 0;
+    syncHistoryButtons();
+  }
+  function syncHistoryButtons() {
+    const h = sheetHistory(current);
+    const u = $('[data-a="undo"]');
+    const r = $('[data-a="redo"]');
+    if (u) {
+      u.disabled = !h.undo.length;
+      const tip = h.undo.length
+        ? "Undo: " + h.undo.at(-1).label + " (Ctrl+Z)"
+        : "Undo (Ctrl+Z)";
+      u.title = tip;
+      u.setAttribute("aria-label", tip);
+    }
+    if (r) {
+      r.disabled = !h.redo.length;
+      const tip = h.redo.length
+        ? "Redo: " + h.redo.at(-1).label + " (Ctrl+Shift+Z)"
+        : "Redo (Ctrl+Shift+Z)";
+      r.title = tip;
+      r.setAttribute("aria-label", tip);
+    }
+  }
+  function travelHistory(forward = false) {
+    const s = current;
+    if (!s) return;
+    const h = sheetHistory(s);
+    const from = forward ? h.redo : h.undo;
+    const to = forward ? h.undo : h.redo;
+    if (!from.length) return;
+    const entry = from.pop();
+    to.push(snapshotSheet(s, entry.label));
+    if (to.length > 32) to.shift();
+    play = false;
+    s.image = entry.image;
+    applyConfig(s, entry.config);
+    sectionId =
+      entry.sectionId && s.sections.some((sec) => sec.id === entry.sectionId)
+        ? entry.sectionId
+        : null;
+    if (undoSnap?.id === s.id && undoSnap.image === s.image) undoSnap = null;
+    render();
+    note((forward ? "Redid: " : "Undid: ") + entry.label + ".");
+  }
   const $ = (q) => root.querySelector(q);
-  const $v = (k) => root.querySelector('[data-v="' + k + '"]');
+  const $v = (k) =>
+    dialogHost.querySelector('[data-v="' + k + '"]') ||
+    appHost.querySelector('[data-v="' + k + '"]');
   const note = (m) => studio.notify?.(m);
   try {
     const p = JSON.parse(
@@ -1146,13 +412,13 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       ["playground", "game", "Playground"],
     ];
     const r = frameRect(s, s.active);
-    return `<div class="an-center"><div class="an-card an-main"><div class="an-tabs">${tabs.map(([v, k, n]) => `<button data-tab="${v}" aria-pressed="${tab === v}">${icon(k)} ${n}</button>`).join("")}</div>
+    return `<div class="an-center"><div class="an-card an-main"><div class="an-tabs">${tabs.map(([v, k, n]) => `<button data-tab="${v}" aria-pressed="${tab === v}">${icon(k)} ${n}</button>`).join("")}<div class="an-history-tools">${tiny("undo", "Undo (Ctrl+Z)", "undo")}${tiny("redo", "Redo (Ctrl+Shift+Z)", "redo")}</div></div>
     ${
       tab === "animation"
         ? `<div class="an-toolbar">${button("detect", "Auto-detect", "scan")}<div class="an-grid-inputs">${input("Cols", "cols", s.grid.cols, "number", 'min="1" max="256"')}${input("Rows", "rows", s.grid.rows, "number", 'min="1" max="256"')}${button("grid", "Apply")}</div>${tiny("gridopts", "Margins and spacing", "sliders")}</div>
     <div class="an-sheet-stage" tabindex="0" role="group" aria-label="Sprite sheet. Use the arrow keys to move between cells, and Space or Enter to select a frame."><canvas class="an-sheet-canvas" aria-label="Frame selection grid"></canvas></div>
     <div class="an-readout"><span data-selected></span><div class="an-row">${tiny("zoomout", "Zoom out", "minus")}<button data-a="fit" title="Fit sheet">Fit</button>${tiny("zoomin", "Zoom in", "plus")}<button data-a="width" title="Fit width">Width</button><button data-a="actual" title="Actual size">1:1</button></div></div>
-    <div class="an-select-tools">${button("all", "Select all")}${button("none", "Clear selection")}${button("section", "Create section", "plus")}</div>`
+    <div class="an-select-tools">${button("all", "Select all")}${button("none", "Clear selection")}${button("section", "Add section", "plus")}</div>`
         : tab === "combat"
           ? `<div class="an-toolbar"><b>Frame hitboxes</b><span class="an-filler"></span>${tiny("combatout", "Zoom out", "minus")}<button class="an-btn" data-a="combatfit">${Math.round(combatZoom * 100)}%</button>${tiny("combatin", "Zoom in", "plus")}</div>
     <div class="an-combat-stage" tabindex="0"><canvas class="an-combat-canvas" aria-label="Draw, move or resize a hitbox"></canvas></div>
@@ -1275,15 +541,88 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     </div></aside>`;
   }
   function openFolds() {
-    return [...root.querySelectorAll("details[open] summary")].map(
+    return [...appHost.querySelectorAll("details[open] summary")].map(
       (el) => el.textContent,
     );
   }
+  function captureFocus() {
+    const el = document.activeElement;
+    if (!(el instanceof HTMLElement) || !appHost.contains(el)) return null;
+    const sel = (attr) =>
+      el.hasAttribute(attr)
+        ? `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`
+        : null;
+    let selector =
+      sel("data-v") ||
+      sel("data-tab") ||
+      sel("data-files") ||
+      sel("data-sheet") ||
+      sel("data-section") ||
+      sel("data-edsec") ||
+      sel("data-set") ||
+      sel("data-a") ||
+      sel("data-nudge");
+    if (!selector && el.hasAttribute("data-frame")) {
+      const scope = el.closest(".an-combat-strip")
+        ? ".an-combat-strip "
+        : ".an-filmstrip ";
+      selector = scope + `[data-frame="${CSS.escape(el.dataset.frame)}"]`;
+    }
+    let summaryText = null;
+    if (!selector && el.tagName === "SUMMARY") summaryText = el.textContent;
+    if (!selector && !summaryText) {
+      for (const cls of [
+        ".an-sheet-stage",
+        ".an-combat-stage",
+        ".an-preview",
+        ".an-playground",
+      ]) {
+        if (el.matches(cls)) {
+          selector = cls;
+          break;
+        }
+      }
+    }
+    if (!selector && !summaryText) return null;
+    const textSel =
+      el instanceof HTMLInputElement &&
+      ["text", "search", "url", "tel", "password"].includes(el.type)
+        ? { start: el.selectionStart, end: el.selectionEnd }
+        : null;
+    return { selector, summaryText, textSel };
+  }
+  function restoreFocus(saved) {
+    if (!saved) return;
+    let target = saved.selector ? appHost.querySelector(saved.selector) : null;
+    if (!target && saved.summaryText != null) {
+      target = [...appHost.querySelectorAll("summary")].find(
+        (el) => el.textContent === saved.summaryText,
+      );
+    }
+    if (target instanceof HTMLElement && !target.disabled) {
+      target.focus({ preventScroll: true });
+      if (saved.textSel && target instanceof HTMLInputElement) {
+        try {
+          target.setSelectionRange(saved.textSel.start, saved.textSel.end);
+        } catch {}
+      }
+    }
+  }
   function render(open = openFolds()) {
+    const savedFocus = captureFocus();
+    const savedScrolls = [
+      ".an-file-list",
+      ".an-sets",
+      ".an-filmstrip",
+      ".an-combat-strip",
+    ].map((sel) => {
+      const el = appHost.querySelector(sel);
+      return el ? [sel, el.scrollLeft, el.scrollTop] : null;
+    });
     pendingScroll ??= { ...scrollPosition };
     root.style.setProperty("--an-left", leftWidth + "px");
     root.style.setProperty("--an-right", rightWidth + "px");
-    root.innerHTML =
+    appHost.innerHTML =
       viewHeader() +
       '<input type="file" data-input hidden multiple accept="image/*"><div class="an-layout">' +
       side() +
@@ -1291,13 +630,13 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         ? mainPane(current) + inspector(current)
         : `<div class="an-card an-empty">${icon("scan")}<h2>Open a sprite sheet</h2><p>Drop an image here to detect its grid and preview its frames.</p>${button("upload", "Import sheets", "upload", "an-primary")}</div>`) +
       "</div>";
-    root
+    appHost
       .querySelectorAll("details")
       .forEach(
         (d) =>
           (d.open = open.includes(d.querySelector("summary")?.textContent)),
       );
-    root.querySelectorAll("[data-thumb]").forEach((el) => {
+    appHost.querySelectorAll("[data-thumb]").forEach((el) => {
       const s = sheets.find((a) => a.id === el.dataset.thumb),
         r = frameRect(s, s.selected[0] || 0);
       el.width = 48;
@@ -1316,6 +655,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       );
     });
     if (current) {
+      syncHistoryButtons();
       updatePixelHandoff();
       drawSheet();
       drawCombat();
@@ -1323,13 +663,29 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       refreshPreview();
       stageDraw(performance.now());
     }
-    requestAnimationFrame(() => {
-      if (current) {
-        drawSheet();
-        drawCombat();
-        refreshPreview();
+    for (const item of savedScrolls) {
+      if (!item) continue;
+      const el = appHost.querySelector(item[0]);
+      if (el) {
+        el.scrollLeft = item[1];
+        el.scrollTop = item[2];
       }
-    });
+    }
+    restoreFocus(savedFocus);
+    const needsDeferredPaint =
+      current &&
+      ((tab === "animation" && !$(".an-sheet-stage")?.clientWidth) ||
+        (tab === "combat" && !$(".an-combat-stage")?.clientWidth) ||
+        !$(".an-preview")?.clientWidth);
+    if (needsDeferredPaint) {
+      requestAnimationFrame(() => {
+        if (current) {
+          drawSheet();
+          drawCombat();
+          refreshPreview();
+        }
+      });
+    }
     tickNeeded();
   }
   function drawSheet() {
@@ -1441,14 +797,27 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       b.setAttribute("aria-pressed", String(active));
       const c = canvas(40, 40),
         r = frameRect(s, i),
-        scale = Math.min(38 / r.w, 38 / r.h);
-      ctx(c).drawImage(
-        rendered(s, i),
-        (40 - r.w * scale) / 2,
-        (40 - r.h * scale) / 2,
+        off = s.offsets[i] || { x: 0, y: 0 },
+        scale = Math.min(38 / r.w, 38 / r.h),
+        dx = (40 - r.w * scale) / 2,
+        dy = (40 - r.h * scale) / 2,
+        g = ctx(c);
+      g.save();
+      g.beginPath();
+      g.rect(dx, dy, r.w * scale, r.h * scale);
+      g.clip();
+      g.drawImage(
+        s.image,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        dx + off.x * scale,
+        dy + off.y * scale,
         r.w * scale,
         r.h * scale,
       );
+      g.restore();
       const l = document.createElement("span");
       l.textContent = String(i + 1).padStart(2, "0");
       b.append(c, l);
@@ -1665,10 +1034,24 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       2 * Math.PI,
     );
     x.fill();
+    const off = s.offsets[f] || { x: 0, y: 0 };
     x.save();
     x.translate(stagePos * w, ground - lift);
     x.scale(face, 1);
-    x.drawImage(rendered(s, f), -fw / 2, -fh, fw, fh);
+    x.beginPath();
+    x.rect(-fw / 2, -fh, fw, fh);
+    x.clip();
+    x.drawImage(
+      s.image,
+      r.x,
+      r.y,
+      r.w,
+      r.h,
+      -fw / 2 + off.x * sc,
+      -fh + off.y * sc,
+      fw,
+      fh,
+    );
     x.restore();
   }
   let prevT = 0;
@@ -1885,18 +1268,17 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     }
   }
   function modal(title, body, cta, handler) {
-    root.querySelector("dialog")?.remove();
+    dialogHost.querySelectorAll("dialog.an-dialog").forEach((el) => el.remove());
     const d = document.createElement("dialog");
     d.className = "an-dialog";
+    d.setAttribute("aria-label", title);
     d.innerHTML = `<form><div class="an-dialog-title"><h2>${title}</h2><button type="button" data-close aria-label="Close">×</button></div>${body}<div class="an-dialog-foot"><button class="an-btn" type="button" data-close>Cancel</button><button class="an-btn an-primary" type="submit">${cta}</button></div></form>`;
-    root.append(d);
+    dialogHost.append(d);
     d.querySelectorAll("[data-close]").forEach(
       (b) => (b.onclick = () => d.close()),
     );
     d.addEventListener("close", () => d.remove());
-    d.addEventListener("click", (e) => {
-      if (e.target === d) d.close();
-    });
+    attachBackdropClose(d);
     d.querySelector("form").onsubmit = async (e) => {
       e.preventDefault();
       if (d._busy) return;
@@ -1964,6 +1346,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
           : ""),
       existing ? "Save changes" : "Create section",
       () => {
+        recordHistory(current, existing ? "Edit section" : "Create section");
         const role = $v("secrole").value,
           name =
             $v("secname").value.trim() ||
@@ -2069,6 +1452,12 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       s.get(copyName && sets.includes(copyName) ? copyName : sets[0]),
     );
     if (revision !== projectRevision) return;
+    if (!record?.collection?.length) {
+      await refreshSets();
+      render();
+      note("That saved set is no longer available.");
+      return;
+    }
     const options = (r) => r.collection.map((a, i) => [i, a.config.name]);
     const d = modal(
       "Copy saved setup",
@@ -2080,6 +1469,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       ) + select("Source sheet", "fromsheet", 0, options(record)),
       "Apply setup",
       () => {
+        recordHistory(target, "Apply saved setup");
         const c = record.collection[+$v("fromsheet").value].config,
           g = target.grid,
           orig = target.original,
@@ -2207,6 +1597,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     } else if (key.startsWith("box-")) {
       const b = s.boxes[s.active];
       if (!b) return;
+      recordHistory(s, "Edit hitbox");
       const k = key.slice(4);
       b[k] =
         k === "type"
@@ -2254,7 +1645,12 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
             if (
               sets.includes(name) &&
               name !== savedName &&
-              !confirm("Replace the existing set “" + name + "”?")
+              !(await confirmDialog({
+                title: "Replace saved set",
+                message: "Replace the existing set “" + name + "”?",
+                confirmLabel: "Replace",
+                host: dialogHost,
+              }))
             )
               return;
             d.close();
@@ -2274,7 +1670,15 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         render();
         return;
       case "clearfiles":
-        if (confirm("Clear all open sheets?")) {
+        if (
+          await confirmDialog({
+            title: "Clear open sheets",
+            message: "Clear all open sheets from Sprite Analyzer?",
+            confirmLabel: "Clear sheets",
+            danger: true,
+            host: dialogHost,
+          })
+        ) {
           sheets.length = 0;
           multi.clear();
           savedName = "";
@@ -2285,6 +1689,12 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     }
     if (!s) return;
     switch (a) {
+      case "undo":
+        travelHistory(false);
+        break;
+      case "redo":
+        travelHistory(true);
+        break;
       case "detect":
       case "grid": {
         const g =
@@ -2299,12 +1709,20 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
               Object.keys(sh.boxes).length ||
               Object.keys(sh.offsets).length,
           ) &&
-          !confirm(
-            "Rebuild the grid and clear its sections, offsets and hitboxes?",
-          )
+          !(await confirmDialog({
+            title: "Rebuild sheet grid",
+            message:
+              "Rebuild the grid and clear its sections, offsets and hitboxes?",
+            confirmLabel: "Rebuild grid",
+            danger: true,
+            host: dialogHost,
+          }))
         )
           return;
-        for (const sh of target) analyze(sh, g, !!g);
+        for (const sh of target) {
+          recordHistory(sh, a === "grid" ? "Grid change" : "Auto-detect grid");
+          analyze(sh, g, !!g);
+        }
         sectionId = null;
         play = false;
         render();
@@ -2344,20 +1762,31 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
               .join("") +
             "</div>",
           "Apply grid",
-          (d) => {
+          async (d) => {
             const opts = Object.fromEntries(
               Object.keys(g).map((k) => [k, +$v("grid-" + k).value]),
             );
             if (
-              (s.sections.length ||
-                Object.keys(s.boxes).length ||
-                Object.keys(s.offsets).length) &&
-              !confirm(
-                "Rebuild the grid and clear its sections, offsets and hitboxes?",
-              )
+              groups().some(
+                (sh) =>
+                  sh.sections.length ||
+                  Object.keys(sh.boxes).length ||
+                  Object.keys(sh.offsets).length,
+              ) &&
+              !(await confirmDialog({
+                title: "Rebuild sheet grid",
+                message:
+                  "Rebuild the grid and clear its sections, offsets and hitboxes?",
+                confirmLabel: "Rebuild grid",
+                danger: true,
+                host: dialogHost,
+              }))
             )
               return;
-            for (const sh of groups()) analyze(sh, opts, true);
+            for (const sh of groups()) {
+              recordHistory(sh, "Grid layout");
+              analyze(sh, opts, true);
+            }
             sectionId = null;
             play = false;
             d.close();
@@ -2367,9 +1796,11 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         break;
       }
       case "all":
+        recordHistory(s, "Select all frames");
         setSelection(span(n), s.active);
         break;
       case "none":
+        recordHistory(s, "Clear selection");
         setSelection([], s.active);
         break;
       case "fit":
@@ -2384,27 +1815,31 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         break;
       case "combatin":
       case "combatout":
-      case "combatfit":
+      case "combatfit": {
         combatZoom =
           a === "combatfit"
             ? 1
             : clamp(combatZoom * (a === "combatin" ? 1.25 : 0.8), 0.2, 12);
         if (a === "combatfit") combatPan = { x: 0, y: 0 };
-        render();
+        drawCombat();
+        const fitBtn = $('[data-a="combatfit"]');
+        if (fitBtn) fitBtn.textContent = Math.round(combatZoom * 100) + "%";
         break;
+      }
       case "section":
         sectionModal();
         break;
       case "copysec":
       case "dlsec":
       case "delsec": {
-        const d = $("dialog"),
+        const d = dialogHost.querySelector("dialog"),
           sec = s.sections.find((x) => x.id === d?.dataset.section);
         if (!sec) break;
         if (a === "copysec") await copyText(toJSON(sec));
         else if (a === "dlsec")
           download(jsonBlob(sec), slug(sec.name) + ".json");
         else {
+          recordHistory(s, "Delete section");
           s.sections = s.sections.filter((v) => v !== sec);
           sectionId = null;
           play = false;
@@ -2428,6 +1863,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         break;
       case "center": {
         if (s.autoAxis) {
+          recordHistory(s, "Clear alignment");
           for (const i of s.selected) delete s.offsets[i];
           s.autoAxis = null;
         } else {
@@ -2438,6 +1874,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
             note("Select frames with visible pixels.");
             break;
           }
+          recordHistory(s, "Auto-align frames");
           for (const i of s.selected) {
             const b = s.bounds[i];
             if (!b) continue;
@@ -2455,11 +1892,13 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         break;
       }
       case "resetoffs":
+        recordHistory(s, "Reset offsets");
         s.offsets = {};
         s.autoAxis = null;
         render();
         break;
       case "snap": {
+        recordHistory(s, "Pixel Snap");
         const old = config(s),
           before = s.image,
           converted = pixelSnap(before, block, colors);
@@ -2478,6 +1917,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       }
       case "undosnap":
         if (undoSnap?.id === s.id) {
+          recordHistory(s, "Undo Pixel Snap");
           const old = config(s);
           s.image = undoSnap.image;
           applyConfig(s, old);
@@ -2492,6 +1932,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         break;
       case "addbox": {
         if (!sectionsFrames().includes(s.active)) break;
+        recordHistory(s, "Add hitbox");
         const r = frameRect(s, s.active);
         const w = Math.max(1, Math.round(r.w / 2));
         const h = Math.max(1, Math.round(r.h / 2));
@@ -2514,6 +1955,10 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       case "afterbox": {
         const b = s.boxes[s.active];
         if (!b) break;
+        recordHistory(
+          s,
+          a === "afterbox" ? "Copy hitbox forward" : "Copy hitbox to all",
+        );
         for (const i of sectionsFrames()) {
           if (a === "afterbox" && i < s.active) continue;
           const r = frameRect(s, i);
@@ -2531,11 +1976,22 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         break;
       }
       case "delbox":
+        if (!s.boxes[s.active]) break;
+        recordHistory(s, "Delete hitbox");
         delete s.boxes[s.active];
         render();
         break;
       case "clearboxes":
-        if (confirm("Clear every hitbox on this sheet?")) {
+        if (
+          await confirmDialog({
+            title: "Clear hitboxes",
+            message: "Clear every hitbox on this sheet?",
+            confirmLabel: "Clear all",
+            danger: true,
+            host: dialogHost,
+          })
+        ) {
+          recordHistory(s, "Clear hitboxes");
           s.boxes = {};
           render();
         }
@@ -2675,6 +2131,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
             input("Sheet name", "newname", s.name, "text", 'maxlength="100"'),
             "Rename",
             (dlg) => {
+              recordHistory(s, "Rename sheet");
               s.name = $v("newname").value.trim() || s.original;
               dlg.close();
               render();
@@ -2712,14 +2169,27 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         if (
           sheets.length &&
           savedName !== d.set &&
-          !confirm("Open this set and replace the current sheets?")
+          !(await confirmDialog({
+            title: "Open saved set",
+            message: "Open this set and replace the current sheets?",
+            confirmLabel: "Open set",
+            host: dialogHost,
+          }))
         )
           return;
         await loadSet(d.set);
         return;
       }
       if (d.delset) {
-        if (confirm("Delete the saved set “" + d.delset + "”?")) {
+        if (
+          await confirmDialog({
+            title: "Delete saved set",
+            message: "Delete the saved set “" + d.delset + "”?",
+            confirmLabel: "Delete",
+            danger: true,
+            host: dialogHost,
+          })
+        ) {
           await storeAction("readwrite", (s) => s.delete(d.delset));
           if (savedName === d.delset) savedName = "";
           await refreshSets();
@@ -2766,6 +2236,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       if (d.nudge) {
         const s = current,
           o = s.offsets[s.active] || { x: 0, y: 0 };
+        recordHistory(s, d.nudge === "reset" ? "Reset frame offset" : "Nudge frame");
         if (d.nudge === "reset") delete s.offsets[s.active];
         else {
           o.x += d.nudge === "left" ? -1 : d.nudge === "right" ? 1 : 0;
@@ -2845,6 +2316,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         ts = performance.now();
       if (!e.shiftKey && lastCellClick.i === i && ts - lastCellClick.at < 340) {
         lastCellClick.i = -1;
+        recordHistory(s, "Toggle all frames");
         setSelection(
           s.selected.length === s.grid.cols * s.grid.rows
             ? []
@@ -2854,6 +2326,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         return;
       }
       if (!e.shiftKey) lastCellClick = { i, at: ts };
+      recordHistory(s, "Frame selection");
       if (e.shiftKey) {
         const anchor = clamp(lastRange, 0, s.grid.cols * s.grid.rows - 1),
           from = Math.min(anchor, i),
@@ -2944,6 +2417,16 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
         old = d.box || { type: "attack", damage: 1, kx: 0, ky: 0 },
         r = frameRect(current, current.active);
       if (!d.moved && p.x === d.start.x && p.y === d.start.y) return;
+      if (!d.moved) {
+        recordHistory(
+          current,
+          d.mode === "move"
+            ? "Move hitbox"
+            : d.mode === "resize"
+              ? "Resize hitbox"
+              : "Draw hitbox",
+        );
+      }
       d.moved = true;
       let b;
       if (d.mode === "move")
@@ -3045,6 +2528,11 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     )
       return;
     const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && (k === "z" || k === "y")) {
+      e.preventDefault();
+      travelHistory(k === "y" || e.shiftKey);
+      return;
+    }
     if (
       e.target.closest(".an-preview") &&
       [" ", "arrowleft", "arrowright"].includes(k)
@@ -3055,7 +2543,9 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       return;
     }
     if (tab === "combat" && (k === "delete" || k === "backspace")) {
+      if (!current.boxes[current.active]) return;
       e.preventDefault();
+      recordHistory(current, "Delete hitbox");
       delete current.boxes[current.active];
       render();
     }
@@ -3090,6 +2580,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       }
       if (k === " " || k === "enter") {
         e.preventDefault();
+        recordHistory(current, "Frame selection");
         const a = new Set(current.selected);
         a.has(current.active)
           ? a.delete(current.active)
@@ -3245,6 +2736,22 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     prevT = 0;
     refreshPreview();
   }
+  document.addEventListener("keydown", (e) => {
+    if (
+      !current ||
+      root.hidden ||
+      !root.isConnected ||
+      root.contains(e.target) ||
+      document.querySelector("dialog[open]") ||
+      e.target.closest("input,select,textarea,[contenteditable]")
+    )
+      return;
+    const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && (k === "z" || k === "y")) {
+      e.preventDefault();
+      travelHistory(k === "y" || e.shiftKey);
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) suspendPreview();
     else tickNeeded();
@@ -3260,7 +2767,7 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
     )
       render();
   });
-  return {
+  const api = {
     captureProject,
     restoreProject,
     getName: () => current?.name ?? "",
@@ -3284,4 +2791,6 @@ export function mountAnalyzer(root, studio, { project = null } = {}) {
       tickNeeded();
     },
   };
+  root._analyzer = api;
+  return api;
 }

@@ -16,19 +16,12 @@ import {
   downloadBlob,
   safeName,
 } from "./pipeline.js";
+import { escapeHtml as attr, attachBackdropClose } from "./shared/dom.js";
 
 const closeIcon =
   '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m6 6 12 12m0-12L6 18"/></svg>';
 const uploadIcon =
   '<svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg>';
-const attr = (s) =>
-  String(s).replace(
-    /[&<>"']/g,
-    (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        c
-      ],
-  );
 const field = (label, name, input, extra = "") =>
   `<label class="px-field" ${extra}><span>${label}</span>${input}</label>`;
 const num = (name, val, min, max, step = 1, placeholder = "") =>
@@ -71,18 +64,7 @@ function dialog(title, content, primary, options = {}) {
     },
     { once: true },
   );
-  d.addEventListener("click", (e) => {
-    if (e.target === d) {
-      const r = d.getBoundingClientRect();
-      if (
-        e.clientX < r.left ||
-        e.clientX > r.right ||
-        e.clientY < r.top ||
-        e.clientY > r.bottom
-      )
-        close();
-    }
-  });
+  attachBackdropClose(d);
   d.showModal();
   function status(message = "", error = false) {
     if (!d.open) return;
@@ -1035,16 +1017,23 @@ export function openLibraryDialog(studio) {
           await restore(p.id);
           ui.close();
         });
-      openBtn.onpointerenter = async () => {
+      openBtn.onpointerenter = async (e) => {
+        if (
+          e.pointerType === "touch" ||
+          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        )
+          return;
         stopHover();
         const ticket = hoverRequest;
         if (p.frameCount < 2) return;
         try {
           const src = await loadProject(p.id, { includeSources: false });
           if (ticket !== hoverRequest || !ui.d.open) return;
+          openBtn.querySelectorAll("canvas").forEach((c) => c.remove());
+          const first = src.frames[0];
           const preview = newCanvas(
-            img.naturalWidth || 100,
-            img.naturalHeight || 100,
+            first?.width || img.naturalWidth || 100,
+            first?.height || img.naturalHeight || 100,
           );
           openBtn.append(preview);
           img.hidden = true;
@@ -1056,13 +1045,20 @@ export function openLibraryDialog(studio) {
           );
           if (!active.length) active.push(...src.frames);
           const animate = () => {
+            const frame = active[i++ % active.length];
             g.clearRect(0, 0, preview.width, preview.height);
+            const scale = Math.min(
+              preview.width / frame.width,
+              preview.height / frame.height,
+            );
+            const dw = Math.round(frame.width * scale),
+              dh = Math.round(frame.height * scale);
             g.drawImage(
-              active[i++ % active.length],
-              0,
-              0,
-              preview.width,
-              preview.height,
+              frame,
+              Math.round((preview.width - dw) / 2),
+              Math.round((preview.height - dh) / 2),
+              dw,
+              dh,
             );
           };
           animate();
@@ -1076,7 +1072,7 @@ export function openLibraryDialog(studio) {
       };
       openBtn.onpointerleave = () => {
         stopHover();
-        openBtn.querySelector("canvas")?.remove();
+        openBtn.querySelectorAll("canvas").forEach((c) => c.remove());
         img.hidden = false;
       };
       const confirm = find(".px-card-confirm"),

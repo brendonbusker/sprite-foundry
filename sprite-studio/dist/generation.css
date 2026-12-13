@@ -54,7 +54,7 @@
   cursor: pointer;
   white-space: normal;
 }
-.gn-dialog .gn-btn:hover {
+.gn-dialog .gn-btn:hover:not(:disabled) {
   background: #f5f3fc;
   border-color: #aaa2c2;
 }
@@ -68,7 +68,7 @@
   border-color: var(--accent, #7352df);
   color: white;
 }
-.gn-dialog .gn-primary:hover {
+.gn-dialog .gn-primary:hover:not(:disabled) {
   background: #6141cb;
   color: #fff;
 }
@@ -149,6 +149,8 @@
   font: 400 0.88rem/1.35 var(--sans, system-ui);
 }
 .gn-field select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
   appearance: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23696375' stroke-width='2'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;

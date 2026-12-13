@@ -1,43 +1,28 @@
-let connection;
-function database() {
-  if (!connection)
-    connection = new Promise((resolve, reject) => {
-      const request = indexedDB.open("sprite-foundry-session", 1);
-      request.onupgradeneeded = () =>
-        request.result.createObjectStore("sessions");
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          connection = null;
-        };
-        db.onclose = () => {
-          connection = null;
-        };
-        resolve(db);
-      };
-      request.onerror = () => reject(request.error);
-    }).catch((error) => {
-      connection = null;
-      throw error;
-    });
-  return connection;
-}
+import { createStore } from "./shared/idb.js";
+
+const sessionStore = createStore("sprite-foundry-session", 1, (db) => {
+  if (!db.objectStoreNames.contains("sessions"))
+    db.createObjectStore("sessions");
+});
+const database = () => sessionStore.open();
+const encodedFrameCache = new WeakMap();
 export async function saveSession(record, stillCurrent) {
-  const cache = new Map();
   function encode(frame) {
-    if (!cache.has(frame))
-      cache.set(
-        frame,
-        new Promise((resolve, reject) =>
-          frame.toBlob(
-            (blob) =>
-              blob ? resolve(blob) : reject(Error("Frame could not be saved")),
-            "image/png",
-          ),
+    let pending = encodedFrameCache.get(frame);
+    if (!pending) {
+      pending = new Promise((resolve, reject) =>
+        frame.toBlob(
+          (blob) =>
+            blob ? resolve(blob) : reject(Error("Frame could not be saved")),
+          "image/png",
         ),
-      );
-    return cache.get(frame);
+      ).catch((error) => {
+        encodedFrameCache.delete(frame);
+        throw error;
+      });
+      encodedFrameCache.set(frame, pending);
+    }
+    return pending;
   }
   const frames = await Promise.all(record.frames.map(encode)),
     sources = await Promise.all(record.sources.map(encode));
@@ -90,13 +75,17 @@ export async function readSession() {
       cache.set(
         blob,
         (async () => {
-          const image = await createImageBitmap(blob),
-            c = document.createElement("canvas");
-          c.width = image.width;
-          c.height = image.height;
-          c.getContext("2d").drawImage(image, 0, 0);
-          image.close();
-          return c;
+          const image = await createImageBitmap(blob);
+          try {
+            const c = document.createElement("canvas");
+            c.width = image.width;
+            c.height = image.height;
+            c.getContext("2d").drawImage(image, 0, 0);
+            encodedFrameCache.set(c, Promise.resolve(blob));
+            return c;
+          } finally {
+            image.close();
+          }
         })(),
       );
     return cache.get(blob);

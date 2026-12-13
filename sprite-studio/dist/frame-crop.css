@@ -9,8 +9,20 @@
   font-size: 0.81rem;
 }
 .fc-dialog .px-heading {
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 0.35rem 1rem;
+}
+.fc-dialog .px-heading > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.fc-tool-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 .fc-stage {
   display: grid;

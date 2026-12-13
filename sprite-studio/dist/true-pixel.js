@@ -3,16 +3,7 @@ import { newCanvas, exportFrames, downloadBlob, safeName } from "./pipeline.js";
 import { openImportDialog, openExportDialog } from "./processing-ui.js";
 import { presets, pixelDefaults, convertPixels } from "./true-pixel-engine.js";
 import { cropFrame, openFrameCrop } from "./frame-crop.js";
-
-const escape = (s) =>
-  String(s).replace(
-    /[&<>"']/g,
-    (c) =>
-      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
-        c
-      ],
-  );
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+import { clamp, escapeHtml as escape } from "./shared/dom.js";
 const maxPixelSide = 512;
 const sizePresets = [16, 32, 48, 64, 96, 128, 256];
 const colorPresets = [8, 16, 32, 64, 128, 256];
@@ -831,6 +822,15 @@ export function mountTruePixel(
         " px"
       : "";
   }
+  const percentReadKeys = new Set([
+    "tolerance",
+    "stability",
+    "edgeStrength",
+    "intensity",
+    "outlineThreshold",
+    "outlineOpacity",
+  ]);
+  const formatRead = (k, val) => val + (percentReadKeys.has(k) ? "%" : "");
   function fields() {
     all("[data-setting]").forEach((f) => {
       const k = f.dataset.setting;
@@ -839,18 +839,7 @@ export function mountTruePixel(
     });
     all("[data-read]").forEach((o) => {
       const k = o.dataset.read;
-      o.value =
-        settings[k] +
-        ([
-          "tolerance",
-          "stability",
-          "edgeStrength",
-          "intensity",
-          "outlineThreshold",
-          "outlineOpacity",
-        ].includes(k)
-          ? "%"
-          : "");
+      o.value = formatRead(k, settings[k]);
     });
     const automatic = settings.palette === "Auto extract";
     const gba = settings.palette === "GBA";
@@ -1177,9 +1166,19 @@ export function mountTruePixel(
       const swatches = q("[data-swatches]");
       swatches.replaceChildren(
         ...(palette || []).map((rgb) => {
-          const swatch = document.createElement("span");
-          swatch.title = colorString(rgb);
-          swatch.style.backgroundColor = swatch.title;
+          const hex = colorString(rgb);
+          const swatch = document.createElement("button");
+          swatch.type = "button";
+          swatch.className = "tp-swatch";
+          swatch.title = "Copy " + hex;
+          swatch.setAttribute("aria-label", "Copy color " + hex);
+          swatch.style.backgroundColor = hex;
+          swatch.onclick = () => {
+            navigator.clipboard
+              ?.writeText(hex)
+              .then(() => studio.notify?.("Copied " + hex))
+              .catch(() => studio.notify?.(hex));
+          };
           return swatch;
         }),
       );
@@ -1795,12 +1794,14 @@ export function mountTruePixel(
           const ids = included();
           if (ids.length) {
             stop();
-            selectFrame(
-              ids[
-                (ids.indexOf(index) + (key === "prev" ? -1 : 1) + ids.length) %
-                  ids.length
-              ],
-            );
+            const pos = ids.indexOf(index);
+            const target =
+              pos >= 0
+                ? ids[(pos + (key === "prev" ? -1 : 1) + ids.length) % ids.length]
+                : key === "next"
+                  ? (ids.find((i) => i > index) ?? ids[0])
+                  : (ids.findLast((i) => i < index) ?? ids.at(-1));
+            selectFrame(target);
           }
           break;
         }
@@ -1967,7 +1968,10 @@ export function mountTruePixel(
       return;
     }
     if (f.matches("[data-setting][type=range]"))
-      q('[data-read="' + f.dataset.setting + '"]').value = f.value;
+      q('[data-read="' + f.dataset.setting + '"]').value = formatRead(
+        f.dataset.setting,
+        f.value,
+      );
     if (f.hasAttribute("data-thumb-size"))
       root.style.setProperty("--tp-thumb", f.value + "px");
     if (f.hasAttribute("data-custom-background"))
@@ -1982,6 +1986,33 @@ export function mountTruePixel(
     if ((e.key === "Delete" || e.key === "Backspace") && marked.size) {
       e.preventDefault();
       exclude();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+      if (cropHistory.length) {
+        e.preventDefault();
+        undoCrop();
+      }
+      return;
+    }
+    if (e.target.closest(".tp-split")) return;
+    if (e.code === "Space" && !e.target.closest("button,a")) {
+      e.preventDefault();
+      playFrames();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const ids = included();
+      if (!ids.length) return;
+      e.preventDefault();
+      stop();
+      const dir = e.key === "ArrowLeft" ? -1 : 1;
+      const pos = ids.indexOf(index);
+      const target =
+        pos >= 0
+          ? ids[(pos + dir + ids.length) % ids.length]
+          : dir > 0
+            ? (ids.find((i) => i > index) ?? ids[0])
+            : (ids.findLast((i) => i < index) ?? ids.at(-1));
+      selectFrame(target);
     }
   });
   const split = q(".tp-split");

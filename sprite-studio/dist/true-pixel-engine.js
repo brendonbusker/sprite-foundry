@@ -1,4 +1,4 @@
-import { newCanvas, processFrames, alphaBounds } from "./pipeline.js";
+import { newCanvas, processFrames, alphaBounds, borderColor } from "./pipeline.js";
 import { quantize } from "./vendor/gifenc.js";
 
 const colors = (s) =>
@@ -200,8 +200,10 @@ async function cutout(src, s, signal) {
     if (s.background === "green") key = [0, 255, 0];
     else if (s.background === "blue") key = [0, 0, 255];
     else if (s.background === "auto") {
-      const srcPix = pixels(src).data;
-      key = [srcPix[0], srcPix[1], srcPix[2]];
+      const srcIm = pixels(src);
+      const detected = borderColor(srcIm.data, srcIm.width, srcIm.height);
+      if (!detected) return f;
+      key = detected;
     }
     const primary = key.indexOf(Math.max(...key)),
       second = (primary + 1) % 3,
@@ -268,41 +270,81 @@ async function prepareSource(frame, s, { signal, preparedSourceCache: cache }) {
 function enhance(im, s) {
   if (!s.edge && !s.outline) return im;
   const d = im.data,
-    w = im.width;
+    w = im.width,
+    h = im.height;
   const original = d.slice(),
     k = Number(s.edgeStrength) / 100,
-    ink = rgb(s.outlineColor);
-  for (let i = 0; i < d.length; i += 4) {
-    if (d[i + 3] === 0) continue;
-    const n = i / 4,
-      x = n % w,
-      y = Math.floor(n / w),
-      nei = [
-        x ? i - 4 : -1,
-        x < w - 1 ? i + 4 : -1,
-        y ? i - 4 * w : -1,
-        y < im.height - 1 ? i + 4 * w : -1,
-      ];
-    let diff = 0;
-    const mean = [0, 0, 0];
-    let count = 0;
-    for (const j of nei) {
-      if (j < 0 || original[j + 3] < 48) {
-        diff = 255;
-        continue;
+    ink = rgb(s.outlineColor),
+    edge = s.edge,
+    outline = s.outline,
+    threshold = s.outlineThreshold * 2.55,
+    opacity = s.outlineOpacity / 100,
+    stride = 4 * w;
+  for (let y = 0; y < h; y++) {
+    const row = y * stride;
+    for (let x = 0; x < w; x++) {
+      const i = row + x * 4;
+      if (d[i + 3] === 0) continue;
+      const r0 = original[i],
+        g0 = original[i + 1],
+        b0 = original[i + 2];
+      let diff = 0,
+        mr = 0,
+        mg = 0,
+        mb = 0,
+        count = 0;
+      for (let dir = 0; dir < 4; dir++) {
+        const j =
+          dir === 0
+            ? x
+              ? i - 4
+              : -1
+            : dir === 1
+              ? x < w - 1
+                ? i + 4
+                : -1
+              : dir === 2
+                ? y
+                  ? i - stride
+                  : -1
+                : y < h - 1
+                  ? i + stride
+                  : -1;
+        if (j < 0 || original[j + 3] < 48) {
+          diff = 255;
+          continue;
+        }
+        count++;
+        const nr = original[j],
+          ng = original[j + 1],
+          nb = original[j + 2];
+        mr += nr;
+        mg += ng;
+        mb += nb;
+        const dr = nr > r0 ? nr - r0 : r0 - nr;
+        const dg = ng > g0 ? ng - g0 : g0 - ng;
+        const db = nb > b0 ? nb - b0 : b0 - nb;
+        if (dr > diff) diff = dr;
+        if (dg > diff) diff = dg;
+        if (db > diff) diff = db;
       }
-      count++;
-      for (let c = 0; c < 3; c++) {
-        mean[c] += original[j + c];
-        diff = Math.max(diff, Math.abs(original[j + c] - original[i + c]));
+      let vr = r0,
+        vg = g0,
+        vb = b0;
+      if (edge && count) {
+        const inv = 1 / count;
+        vr += (vr - mr * inv) * k;
+        vg += (vg - mg * inv) * k;
+        vb += (vb - mb * inv) * k;
       }
-    }
-    for (let c = 0; c < 3; c++) {
-      let v = original[i + c];
-      if (s.edge && count) v += (v - mean[c] / count) * k;
-      if (s.outline && diff > s.outlineThreshold * 2.55)
-        v += ((ink[c] - v) * s.outlineOpacity) / 100;
-      d[i + c] = v;
+      if (outline && diff > threshold) {
+        vr += (ink[0] - vr) * opacity;
+        vg += (ink[1] - vg) * opacity;
+        vb += (ink[2] - vb) * opacity;
+      }
+      d[i] = vr;
+      d[i + 1] = vg;
+      d[i + 2] = vb;
     }
   }
   return im;
@@ -417,63 +459,110 @@ function perceptualColor([red, green, blue]) {
   return [303.67 * Math.log1p(0.0039 * lightness), scale * e, scale * f];
 }
 
-function remap(im, palette, s) {
+function makePaletteMatcher(palette) {
+  const coords = palette.map(perceptualColor);
+  const len = palette.length;
+  const lArr = new Float64Array(len),
+    aArr = new Float64Array(len),
+    bArr = new Float64Array(len);
+  for (let c = 0; c < len; c++) {
+    lArr[c] = coords[c][0];
+    aArr[c] = coords[c][1];
+    bArr[c] = coords[c][2];
+  }
+  return { lArr, aArr, bArr, len, cache: new Map() };
+}
+
+function remap(im, palette, s, matcher = makePaletteMatcher(palette)) {
   const d = im.data,
     w = im.width,
-    size = w * im.height;
+    h = im.height,
+    size = w * h;
   const diffusion = s.dither === "floyd",
     ordered = s.dither === "ordered",
     error = diffusion ? new Float32Array(size * 3) : null;
-  const paletteCoordinates = palette.map(perceptualColor);
-  const cache = new Map(),
-    intensity = s.intensity / 100;
-  for (let p = 0; p < size; p++) {
-    const i = p * 4;
-    if (!d[i + 3]) continue;
-    const x = p % w,
-      y = Math.floor(p / w),
-      offset = ordered
-        ? (bayer[(y & 3) * 4 + (x & 3)] - 7.5) * 4 * intensity
-        : 0;
-    const v = [0, 1, 2].map((c) =>
-      Math.round(
-        clamp(d[i + c] + (diffusion ? error[p * 3 + c] : offset), 0, 255),
-      ),
-    );
-    const key = (v[0] << 16) | (v[1] << 8) | v[2];
-    let index = cache.get(key);
-    if (index === undefined) {
-      const [lightness, a, b] = perceptualColor(v);
-      let best = Infinity;
-      for (let c = 0; c < palette.length; c++) {
-        const point = paletteCoordinates[c],
-          dist =
-            (lightness - point[0]) ** 2 +
-            (a - point[1]) ** 2 +
-            (b - point[2]) ** 2;
-        if (dist < best) {
-          index = c;
-          best = dist;
+  const { lArr, aArr, bArr, len, cache } = matcher,
+    intensity = s.intensity / 100,
+    diffScale = intensity / 16;
+  const query = [0, 0, 0];
+  for (let y = 0, p = 0; y < h; y++) {
+    const bayerRow = (y & 3) * 4;
+    for (let x = 0; x < w; x++, p++) {
+      const i = p * 4;
+      if (!d[i + 3]) continue;
+      let vr, vg, vb;
+      if (diffusion) {
+        const ep = p * 3;
+        vr = Math.round(clamp(d[i] + error[ep], 0, 255));
+        vg = Math.round(clamp(d[i + 1] + error[ep + 1], 0, 255));
+        vb = Math.round(clamp(d[i + 2] + error[ep + 2], 0, 255));
+      } else if (ordered) {
+        const offset = (bayer[bayerRow + (x & 3)] - 7.5) * 4 * intensity;
+        vr = Math.round(clamp(d[i] + offset, 0, 255));
+        vg = Math.round(clamp(d[i + 1] + offset, 0, 255));
+        vb = Math.round(clamp(d[i + 2] + offset, 0, 255));
+      } else {
+        vr = d[i];
+        vg = d[i + 1];
+        vb = d[i + 2];
+      }
+      const key = (vr << 16) | (vg << 8) | vb;
+      let index = cache.get(key);
+      if (index === undefined) {
+        query[0] = vr;
+        query[1] = vg;
+        query[2] = vb;
+        const [lightness, a, b] = perceptualColor(query);
+        let best = Infinity;
+        for (let c = 0; c < len; c++) {
+          const dl = lightness - lArr[c],
+            da = a - aArr[c],
+            db = b - bArr[c],
+            dist = dl * dl + da * da + db * db;
+          if (dist < best) {
+            index = c;
+            best = dist;
+          }
+        }
+        cache.set(key, index);
+      }
+      const chosen = palette[index];
+      if (diffusion) {
+        const er = (vr - chosen[0]) * diffScale,
+          eg = (vg - chosen[1]) * diffScale,
+          eb = (vb - chosen[2]) * diffScale;
+        if (x + 1 < w && d[i + 7]) {
+          const e1 = (p + 1) * 3;
+          error[e1] += er * 7;
+          error[e1 + 1] += eg * 7;
+          error[e1 + 2] += eb * 7;
+        }
+        if (y + 1 < h) {
+          const below = p + w;
+          if (x > 0 && d[(below - 1) * 4 + 3]) {
+            const e2 = (below - 1) * 3;
+            error[e2] += er * 3;
+            error[e2 + 1] += eg * 3;
+            error[e2 + 2] += eb * 3;
+          }
+          if (d[below * 4 + 3]) {
+            const e3 = below * 3;
+            error[e3] += er * 5;
+            error[e3 + 1] += eg * 5;
+            error[e3 + 2] += eb * 5;
+          }
+          if (x + 1 < w && d[(below + 1) * 4 + 3]) {
+            const e4 = (below + 1) * 3;
+            error[e4] += er;
+            error[e4 + 1] += eg;
+            error[e4 + 2] += eb;
+          }
         }
       }
-      cache.set(key, index);
+      d[i] = chosen[0];
+      d[i + 1] = chosen[1];
+      d[i + 2] = chosen[2];
     }
-    if (diffusion) {
-      const neighbors = [
-        [p + 1, 7, x + 1 < w],
-        [p + w - 1, 3, x > 0],
-        [p + w, 5, true],
-        [p + w + 1, 1, x + 1 < w],
-      ];
-      for (const [j, weight, ok] of neighbors)
-        if (ok && j < size && d[j * 4 + 3])
-          for (let c = 0; c < 3; c++)
-            error[j * 3 + c] +=
-              ((v[c] - palette[index][c]) * weight * intensity) / 16;
-    }
-    d[i] = palette[index][0];
-    d[i + 1] = palette[index][1];
-    d[i + 2] = palette[index][2];
   }
 }
 function stabilize(images, s, palettes, shared) {
@@ -556,12 +645,13 @@ export async function convertPixels(frames, settings = {}, options = {}) {
     previewPalette ||
     presets[s.palette] ||
     (s.shared ? paletteFrom(images, s) : null);
+  const sharedMatcher = shared ? makePaletteMatcher(shared) : null;
   const palettes = [];
   for (let i = 0; i < images.length; i++) {
     await report("Coloring", i + 1);
     const palette = shared || paletteFrom([images[i]], s);
     palettes.push(palette);
-    remap(images[i], palette, s);
+    remap(images[i], palette, s, sharedMatcher || undefined);
   }
   stabilize(images, s, palettes, shared);
   options.signal?.throwIfAborted();

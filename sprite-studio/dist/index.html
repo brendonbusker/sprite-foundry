@@ -11,6 +11,7 @@
     />
     <link rel="icon" href="./assets/mark.svg" />
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./shared/ui.css" />
     <link rel="stylesheet" href="./processing.css" />
     <link rel="stylesheet" href="./analyzer.css" />
     <link rel="stylesheet" href="./generation.css" />
@@ -54,6 +55,15 @@
           >
             <i data-icon="library"></i><span>Asset library</span></button
           ><span class="end-rule"></span
+          ><button
+            class="icon-button"
+            id="theme-toggle"
+            title="Switch to dark theme"
+            aria-label="Switch to dark theme"
+            aria-pressed="false"
+          >
+            <i data-icon="moon" data-size="18"></i>
+          </button
           ><button
             class="icon-button"
             id="help"
@@ -258,8 +268,17 @@
                   </button>
                   <button
                     class="stage-btn"
+                    id="onion"
+                    title="Toggle onion skin (O)"
+                    aria-label="Toggle onion skin"
+                    aria-pressed="false"
+                  >
+                    <i data-icon="onion" data-size="15"></i>
+                  </button>
+                  <button
+                    class="stage-btn"
                     id="grid"
-                    title="Toggle canvas grid"
+                    title="Toggle canvas grid (G)"
                     aria-label="Toggle canvas grid"
                     aria-pressed="true"
                   >

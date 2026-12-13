@@ -1,8 +1,8 @@
 import { icon, decorate } from "./icons.js";
 import { canvas, copyFrame, makeAnimation } from "./animation.js";
 import { readSession, saveSelection, saveSession } from "./session-store.js";
+import { clamp, attachBackdropClose } from "./shared/dom.js";
 const $ = (id) => document.getElementById(id),
-  clamp = (x, min, max) => Math.max(min, Math.min(max, x)),
   pad = (n) => String(n).padStart(2, "0");
 decorate();
 let state = {
@@ -30,6 +30,7 @@ let undoStack = [],
   timer = 0,
   zoom = 2,
   grid = true,
+  onionSkin = false,
   pan = { x: 0, y: 0 },
   sheetPan = { x: 0, y: 0 },
   sceneX = 0,
@@ -516,7 +517,7 @@ function makeSheet() {
       f.height * (ch / h),
     ),
   );
-  sheetCache = { image: s, w: columns * w, h: rows * h };
+  sheetCache = { image: s, w: columns * w, h: rows * h, columns, cw, ch };
   return sheetCache;
 }
 function draw() {
@@ -533,7 +534,52 @@ function draw() {
   const g = art.getContext("2d");
   g.clearRect(0, 0, art.width, art.height);
   g.imageSmoothingEnabled = false;
+  if (view === "sprite" && onionSkin) {
+    const active = activeIndices();
+    const pos = active.indexOf(state.frameIndex);
+    if (active.length > 1) {
+      const prevIdx =
+        pos > 0
+          ? active[pos - 1]
+          : state.loop
+            ? active.at(-1)
+            : active.findLast((i) => i < state.frameIndex);
+      if (prevIdx !== undefined && prevIdx !== state.frameIndex) {
+        const prev = state.frames[prevIdx];
+        g.save();
+        g.globalAlpha = 0.28;
+        g.drawImage(
+          prev,
+          Math.floor((art.width - prev.width) / 2),
+          Math.floor((art.height - prev.height) / 2),
+        );
+        g.restore();
+      }
+    }
+  }
   g.drawImage(target, 0, 0);
+  if (sheet) {
+    const activePos = activeIndices().indexOf(state.frameIndex);
+    if (activePos >= 0) {
+      const col = activePos % sheet.columns,
+        row = Math.floor(activePos / sheet.columns);
+      const sx = col * sheet.cw,
+        sy = row * sheet.ch;
+      g.save();
+      g.fillStyle = "rgba(139, 108, 245, 0.14)";
+      g.fillRect(sx, sy, sheet.cw, sheet.ch);
+      g.strokeStyle = "#a78bfa";
+      g.lineWidth = Math.max(1.5, Math.min(sheet.cw, sheet.ch) * 0.025);
+      const inset = g.lineWidth / 2;
+      g.strokeRect(
+        sx + inset,
+        sy + inset,
+        Math.max(1, sheet.cw - g.lineWidth),
+        Math.max(1, sheet.ch - g.lineWidth),
+      );
+      g.restore();
+    }
+  }
   const availW = Math.max(70, stage.clientWidth - 75),
     availH = Math.max(70, stage.clientHeight - (view === "scene" ? 95 : 58));
   let factor = zoom;
@@ -563,6 +609,11 @@ function draw() {
   stage.classList.toggle("scene", view === "scene");
   stage.classList.toggle("grid-on", grid);
   $("grid").setAttribute("aria-pressed", String(grid));
+  const onionBtn = $("onion");
+  if (onionBtn) {
+    onionBtn.setAttribute("aria-pressed", String(onionSkin));
+    onionBtn.hidden = view !== "sprite";
+  }
   $("pan-hint").textContent = view === "scene" ? "Drag to move" : "Drag to pan";
   [$("view-sprite"), $("view-sheet"), $("view-scene")].forEach((b, i) =>
     b.setAttribute(
@@ -763,6 +814,7 @@ function reorder(from, to) {
 function dialog(title, html, attach) {
   const d = document.createElement("dialog");
   d.className = "sf-dialog";
+  d.setAttribute("aria-label", title);
   d.innerHTML =
     '<header><h2></h2><button class="icon-button" aria-label="Close">' +
     icon("close") +
@@ -772,18 +824,7 @@ function dialog(title, html, attach) {
   d.querySelector("h2").textContent = title;
   d.querySelector("header button").onclick = () => d.close();
   d.addEventListener("close", () => d.remove());
-  d.addEventListener("click", (e) => {
-    if (e.target === d) {
-      const r = d.getBoundingClientRect();
-      if (
-        e.clientX < r.left ||
-        e.clientX > r.right ||
-        e.clientY < r.top ||
-        e.clientY > r.bottom
-      )
-        d.close();
-    }
-  });
+  attachBackdropClose(d);
   document.body.append(d);
   attach?.(d);
   d.showModal();
@@ -1051,7 +1092,7 @@ function frameActions(anchor) {
 function help() {
   dialog(
     "Studio guide",
-    "<p>Import your base image or a downloaded Google Flow clip. For video, choose the time range and sampling rate. Open Background &amp; processing to remove the background and align the frames, then export your sheet.</p><p>Sprite Analyzer opens the current animation. It also accepts existing sheets for frame detection, alignment and hitbox editing. True Pixel converts artwork and clips to a fixed pixel resolution and shared palette.</p><dl><dt>Play or pause</dt><dd><kbd>Space</kbd></dd><dt>Step through frames</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl / ⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl / ⌘ Shift Z</kbd></dd><dt>Frame actions</dt><dd><kbd>Right-click</kbd></dd><dt>Reorder frames</dt><dd><kbd>Drag</kbd></dd></dl>",
+    "<p>Import your base image or a downloaded Google Flow clip. For video, choose the time range and sampling rate. Open Background &amp; processing to remove the background and align the frames, then export your sheet.</p><p>Sprite Analyzer opens the current animation. It also accepts existing sheets for frame detection, alignment and hitbox editing. True Pixel converts artwork and clips to a fixed pixel resolution and shared palette.</p><dl><dt>Play or pause</dt><dd><kbd>Space</kbd></dd><dt>Step through frames</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd><dt>Zoom preview</dt><dd><kbd>Scroll</kbd></dd><dt>Recenter preview</dt><dd><kbd>Home</kbd></dd><dt>Toggle onion skin / grid</dt><dd><kbd>O</kbd> <kbd>G</kbd></dd><dt>Undo</dt><dd><kbd>Ctrl / ⌘ Z</kbd></dd><dt>Redo</dt><dd><kbd>Ctrl / ⌘ Shift Z</kbd></dd><dt>Frame actions</dt><dd><kbd>Right-click</kbd></dd><dt>Reorder frames</dt><dd><kbd>Drag</kbd></dd></dl>",
   );
 }
 const routes = {
@@ -1208,6 +1249,15 @@ stage.addEventListener("keydown", (e) => {
   if (delta) movePan(x + delta[0], y + delta[1]);
   else movePan(0, 0);
 });
+stage.addEventListener(
+  "wheel",
+  (e) => {
+    e.preventDefault();
+    zoom = boundedZoom(zoom * (e.deltaY < 0 ? 1.12 : 0.89));
+    draw();
+  },
+  { passive: false },
+);
 bind("recenter", () => movePan(0, 0));
 bind("import", () => processing("openImportDialog"));
 bind("replace-source", () => processing("openImportDialog"));
@@ -1289,9 +1339,39 @@ for (const mode of ["sprite", "sheet", "scene"])
     view = mode;
     draw();
   });
+bind("onion", () => {
+  onionSkin = !onionSkin;
+  draw();
+});
 bind("grid", () => {
   grid = !grid;
   draw();
+});
+function applyTheme(theme) {
+  const dark = theme === "dark";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = dark ? "#14121d" : "#f6f5fa";
+  const btn = $("theme-toggle");
+  if (btn) {
+    btn.innerHTML = icon(dark ? "sun" : "moon", 18);
+    const label = dark ? "Switch to light theme" : "Switch to dark theme";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("aria-pressed", String(dark));
+  }
+}
+try {
+  const savedTheme = localStorage.getItem("sf.theme");
+  if (savedTheme === "dark" || savedTheme === "light") applyTheme(savedTheme);
+} catch {}
+bind("theme-toggle", () => {
+  const next =
+    document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  applyTheme(next);
+  try {
+    localStorage.setItem("sf.theme", next);
+  } catch {}
 });
 bind("zoom-level", () => {
   zoom = defaultZoom();
@@ -1426,6 +1506,19 @@ document.addEventListener("keydown", (e) => {
   if (e.code === "Space" && !e.target.closest("button,a")) {
     e.preventDefault();
     play();
+  }
+  if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === "o" && view === "sprite") {
+      onionSkin = !onionSkin;
+      draw();
+      return;
+    }
+    if (key === "g") {
+      grid = !grid;
+      draw();
+      return;
+    }
   }
   if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
     e.preventDefault();

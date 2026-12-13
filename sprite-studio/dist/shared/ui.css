@@ -1,0 +1,121 @@
+/* Shared studio UI primitives (zero-build static CSS, GitHub Pages friendly). */
+.sf-confirm-dialog {
+  width: min(410px, calc(100vw - 24px));
+  padding: 0;
+  border: 1px solid var(--border, #dedde6);
+  border-radius: 13px;
+  background: var(--panel, #fff);
+  color: var(--ink, #25232f);
+  font-family: var(--sans, system-ui, sans-serif);
+  box-shadow: 0 22px 72px #1c143038;
+  overflow: hidden;
+}
+.sf-confirm-dialog::backdrop {
+  background: #1a152a66;
+  backdrop-filter: blur(2px);
+}
+.sf-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 18px 12px;
+  border-bottom: 1px solid var(--border, #dedde6);
+}
+.sf-confirm-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.sf-confirm-dialog .sf-confirm-x {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #706e7d);
+  cursor: pointer;
+}
+.sf-confirm-dialog .sf-confirm-x:hover {
+  background: var(--accent-light, #f0ebfc);
+  color: var(--ink, #25232f);
+}
+.sf-confirm-msg {
+  margin: 0;
+  padding: 16px 18px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--muted, #706e7d);
+}
+.sf-confirm-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px 15px;
+  border-top: 1px solid var(--border, #dedde6);
+}
+.sf-confirm-dialog .sf-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 6px 13px;
+  border-radius: 7px;
+  border: 1px solid var(--border, #dedde6);
+  background: var(--panel, #fff);
+  color: var(--ink, #25232f);
+  font: 600 0.85rem/1.2 var(--sans, system-ui, sans-serif);
+  cursor: pointer;
+}
+.sf-confirm-dialog .sf-confirm-btn:hover {
+  background: #f5f3fa;
+}
+.sf-confirm-dialog .sf-confirm-ok {
+  background: var(--accent, #7352df);
+  border-color: var(--accent, #7352df);
+  color: #fff;
+}
+.sf-confirm-dialog .sf-confirm-ok:hover {
+  background: var(--accent-deep, #6142c9);
+}
+.sf-confirm-dialog .sf-confirm-danger {
+  background: #c93b4b;
+  border-color: #c93b4b;
+  color: #fff;
+}
+.sf-confirm-dialog .sf-confirm-danger:hover {
+  background: #b02e3d;
+}
+:root[data-theme="dark"] .sf-confirm-dialog {
+  background: #1c192a;
+  border-color: #342f4a;
+  color: var(--ink);
+}
+:root[data-theme="dark"] .sf-confirm-dialog .sf-confirm-btn:not(.sf-confirm-ok) {
+  background: #252137;
+  border-color: #3c3656;
+  color: var(--ink);
+}
+:root[data-theme="dark"] .sf-confirm-dialog .sf-confirm-btn:not(.sf-confirm-ok):hover {
+  background: #302b47;
+}
+:root[data-theme="dark"] .sf-confirm-dialog .sf-confirm-ok:not(.sf-confirm-danger) {
+  background: #7c5ce8;
+  border-color: #8f72f5;
+  color: #fff;
+}
+:root[data-theme="dark"] .sf-confirm-dialog .sf-confirm-ok:not(.sf-confirm-danger):hover {
+  background: #6c4cd9;
+}
+:root[data-theme="dark"] .sf-confirm-dialog .sf-confirm-danger {
+  background: #d94657;
+  border-color: #e45c6c;
+  color: #fff;
+}
+:root[data-theme="dark"] .sf-confirm-dialog .sf-confirm-danger:hover {
+  background: #c03445;
+}

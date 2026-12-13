@@ -1,10 +1,12 @@
 // Pixel data always travels through the pipeline as a sequence of RGBA canvases.
+import { createStore } from "./shared/idb.js";
+import { clamp, canvasBlob, downloadBlob } from "./shared/dom.js";
+export { canvasBlob, downloadBlob };
 const MAX_FRAME_PIXELS = 32 * 1024 * 1024;
 const MAX_SEQUENCE_PIXELS = 96 * 1024 * 1024;
 const MAX_FRAMES = 1200;
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
 const ctx = (canvas) => canvas.getContext("2d", { willReadFrequently: true });
-const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const finite = (value, fallback) =>
   value !== "" && Number.isFinite(Number(value)) ? Number(value) : fallback;
 const whole = (value, fallback) => Math.round(finite(value, fallback));
@@ -49,19 +51,6 @@ function copySurface(image, w = image.width, h = image.height) {
   g.imageSmoothingEnabled = false;
   g.drawImage(image, 0, 0, w, h);
   return result;
-}
-export function canvasBlob(frame) {
-  return new Promise((resolve, reject) =>
-    frame.toBlob(
-      (blob) =>
-        blob
-          ? resolve(blob)
-          : reject(
-              new Error("Could not encode the canvas. Try a smaller size."),
-            ),
-      "image/png",
-    ),
-  );
 }
 async function decodeStill(file, maxSide = 0) {
   const url = URL.createObjectURL(file);
@@ -272,9 +261,15 @@ async function animatedImage(file, options, type) {
     !(await ImageDecoder.isTypeSupported(type))
   )
     return null;
-  const decoder = new ImageDecoder({ data: await file.arrayBuffer(), type });
+  let decoder;
   try {
+    decoder = new ImageDecoder({ data: await file.arrayBuffer(), type });
     await decoder.tracks.ready;
+  } catch {
+    decoder?.close();
+    return null;
+  }
+  try {
     const count = decoder.tracks.selectedTrack?.frameCount || 0;
     if (count < 2) return null;
     const step = Math.max(1, whole(options.step, 1));
@@ -343,9 +338,14 @@ export async function importFiles(files, options = {}) {
     else if (file.type === "image/gif" || /\.gif$/i.test(file.name || ""))
       next = await gifFrames(file, options);
     else {
+      const name = file.name || "";
       const type =
         file.type ||
-        (/\.webp$/i.test(file.name || "") ? "image/webp" : "image/png");
+        (/\.webp$/i.test(name)
+          ? "image/webp"
+          : /\.(png|apng)$/i.test(name)
+            ? "image/png"
+            : "");
       if (
         (type === "image/webp" ||
           type === "image/png" ||
@@ -421,7 +421,7 @@ export function alphaBounds(frame, threshold = 1) {
     }
   return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
 }
-function borderColor(data, w, h) {
+export function borderColor(data, w, h) {
   const colors = new Map();
   const add = (x, y) => {
     const i = (y * w + x) * 4;
@@ -629,6 +629,8 @@ export async function processFrames(frames, options = {}) {
   if (!frames.length) throw new Error("Import a frame first.");
   const work = [],
     bounds = [];
+  const gifenc =
+    options.paletteSize > 1 ? await import("./vendor/gifenc.js") : null;
   for (let i = 0; i < frames.length; i++) {
     options.signal?.throwIfAborted();
     const f = copySurface(frames[i]),
@@ -643,8 +645,8 @@ export async function processFrames(frames, options = {}) {
       matte(pixels, options);
       g.putImageData(pixels, 0, 0);
     }
-    if (options.paletteSize > 1) {
-      const { quantize, applyPalette } = await import("./vendor/gifenc.js");
+    if (gifenc) {
+      const { quantize, applyPalette } = gifenc;
       const im = g.getImageData(0, 0, f.width, f.height);
       const palette = quantize(
         im.data,
@@ -738,20 +740,24 @@ export function packSheet(frames, options = {}) {
     height = Math.max(...frames.map((f) => f.height));
   const cellW = (width + pad * 2) * factor,
     cellH = (height + pad * 2) * factor;
-  const canvas = newCanvas(cellW * columns, cellH * rows),
-    g = ctx(canvas);
-  g.imageSmoothingEnabled = false;
+  const draw = options.draw !== false;
+  const sheetW = cellW * columns,
+    sheetH = cellH * rows;
+  const canvas = draw ? newCanvas(sheetW, sheetH) : null,
+    g = canvas ? ctx(canvas) : null;
+  if (g) g.imageSmoothingEnabled = false;
   const fps = clamp(finite(options.fps, 12), 0.1, 120);
   const entries = frames.map((f, i) => {
     const x = (i % columns) * cellW + pad * factor,
       y = Math.floor(i / columns) * cellH + pad * factor;
-    g.drawImage(
-      f,
-      x + Math.floor((width - f.width) / 2) * factor,
-      y + Math.floor((height - f.height) / 2) * factor,
-      f.width * factor,
-      f.height * factor,
-    );
+    if (g)
+      g.drawImage(
+        f,
+        x + Math.floor((width - f.width) / 2) * factor,
+        y + Math.floor((height - f.height) / 2) * factor,
+        f.width * factor,
+        f.height * factor,
+      );
     return {
       filename: name + "-" + String(i + 1).padStart(3, "0") + ".png",
       frame: { x, y, w: width * factor, h: height * factor },
@@ -769,7 +775,7 @@ export function packSheet(frames, options = {}) {
       app: "Pixel Art Studio",
       image: name + ".png",
       format: "RGBA8888",
-      size: { w: canvas.width, h: canvas.height },
+      size: { w: sheetW, h: sheetH },
       scale: String(factor),
       frameTags: [
         { name, from: 0, to: entries.length - 1, direction: "forward" },
@@ -782,16 +788,6 @@ export function packSheet(frames, options = {}) {
     },
   };
   return { canvas, manifest };
-}
-export function downloadBlob(blob, name) {
-  const url = URL.createObjectURL(blob),
-    link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 async function uniformFrame(f, w, h, factor) {
   const surface = newCanvas(w * factor, h * factor),
@@ -812,7 +808,10 @@ export async function exportFrames(frames, options = {}) {
     format = options.format || "png";
   let blob, filename;
   if (["png", "sheet", "json", "bundle"].includes(format)) {
-    const { canvas, manifest } = packSheet(frames, options),
+    const { canvas, manifest } = packSheet(frames, {
+        ...options,
+        draw: format !== "json",
+      }),
       json = JSON.stringify(manifest, null, 2);
     if (format === "json") {
       blob = new Blob([json], { type: "application/json" });
@@ -910,41 +909,20 @@ export async function exportFrames(frames, options = {}) {
   if (options.download !== false) downloadBlob(blob, filename);
   return { blob, filename };
 }
-let dbPromise;
-function projectDB() {
-  if (!dbPromise)
-    dbPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open("pixel-art-studio-library", 2);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains("projects"))
-          db.createObjectStore("projects", { keyPath: "id" });
-        if (!db.objectStoreNames.contains("frames"))
-          db.createObjectStore("frames");
-        if (!db.objectStoreNames.contains("clips"))
-          db.createObjectStore("clips");
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          dbPromise = null;
-        };
-        resolve(db);
-      };
-      request.onerror = () => reject(request.error);
-      request.onblocked = () =>
-        reject(
-          new Error(
-            "Close other Sprite Foundry tabs, then reopen the library.",
-          ),
-        );
-    }).catch((error) => {
-      dbPromise = null;
-      throw error;
-    });
-  return dbPromise;
-}
+const libraryStore = createStore(
+  "pixel-art-studio-library",
+  2,
+  (db) => {
+    if (!db.objectStoreNames.contains("projects"))
+      db.createObjectStore("projects", { keyPath: "id" });
+    if (!db.objectStoreNames.contains("frames"))
+      db.createObjectStore("frames");
+    if (!db.objectStoreNames.contains("clips"))
+      db.createObjectStore("clips");
+  },
+  "Close other Sprite Foundry tabs, then reopen the library.",
+);
+const projectDB = () => libraryStore.open();
 function resultOf(request) {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
