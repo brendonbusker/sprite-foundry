@@ -17,3 +17,15 @@ From this folder, run `node serve.mjs` and open [Sprite Foundry](http://127.0.0.
 6. Export a transparent PNG sheet, a sheet with atlas data or individual frames. Use **Asset library** to keep named versions across sessions in this browser.
 
 Video decoding uses the browser's supported codecs. Browser storage belongs to the current app address and browser profile. Export the assets you want to keep independently.
+
+## Browser tests
+
+Start the local studio with `node serve.mjs`. In a second terminal, run the following from `sprite-studio/tests` with Node.js 20 or newer.
+
+```sh
+npm ci
+npx playwright install chromium
+npm test
+```
+
+The tests use a fresh browser profile. They import a generated sequence, crop it, transfer selected frames through Analyzer and True Pixel, compare the exported PNG with the preview, and check navigation and keyboard controls. Set `STUDIO_URL` to run against a deployed copy. Install the corresponding Playwright browser and set `TEST_BROWSER=firefox` or `TEST_BROWSER=webkit` to run the same checks with a different engine.

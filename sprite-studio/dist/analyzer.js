@@ -298,6 +298,7 @@ function config(s) {
     grid,
     selected,
     active,
+    autoAxis,
     sections,
     offsets,
     boxes,
@@ -317,6 +318,7 @@ function config(s) {
     grid,
     selected,
     active,
+    autoAxis,
     sections,
     offsets,
     boxes,
@@ -560,15 +562,18 @@ function bundleConfig(s, base, draw = true) {
       const b = s.boxes[id],
         r = frameRect(s, id),
         offset = s.offsets[id] || { x: 0, y: 0 };
-      if (b)
+      if (b) {
+        const x = Math.floor(((b.x + offset.x) * w) / r.w),
+          y = Math.floor(((b.y + offset.y) * h) / r.h);
         hitboxes.push({
           ...b,
           frame: i,
-          x: Math.round(((b.x + offset.x) * w) / r.w),
-          y: Math.round(((b.y + offset.y) * h) / r.h),
-          w: Math.round((b.w * w) / r.w),
-          h: Math.round((b.h * h) / r.h),
+          x,
+          y,
+          w: Math.ceil(((b.x + offset.x + b.w) * w) / r.w) - x,
+          h: Math.ceil(((b.y + offset.y + b.h) * h) / r.h) - y,
         });
+      }
       return { index: i, source: id, x: left, y: top, w, h };
     });
   const data = {
@@ -606,7 +611,7 @@ function playbackSource() {
   const image = new Image();
   image.src = new URL(sheet.image, base).href;
   await image.decode();
-  const boxes = sheet.hitboxes ? await fetchJSON(new URL(sheet.hitboxes, base)) : [];
+  const boxes = sheet.hitboxData || (sheet.hitboxes ? await fetchJSON(new URL(sheet.hitboxes, base)) : []);
   const hitboxes = new Map(boxes.map(box => [box.frame, box]));
   return {
     sheet, image,
@@ -692,6 +697,8 @@ export function mountAnalyzer(root, studio) {
   } catch {}
   function useSheet(s) {
     current = s;
+    lastRange = s?.active ?? 0;
+    lastCellClick = { i: -1, at: 0 };
     sectionId = null;
     play = false;
     playPos = 0;
@@ -777,8 +784,17 @@ export function mountAnalyzer(root, studio) {
       : [current];
   }
   function sectionsFrames() {
-    const ids = current.sections.flatMap((a) => a.frames);
-    return ids.length ? sorted(ids) : current.selected;
+    return sorted([
+      ...current.selected,
+      ...current.sections.flatMap((a) => a.frames),
+    ]);
+  }
+  function combatFrameButtons() {
+    return (
+      sectionsFrames()
+        .map((i) => `<button data-frame="${i}">F${i + 1}</button>`)
+        .join("") || "Select frames in Animation to edit hitboxes."
+    );
   }
   function section() {
     return current?.sections.find((s) => s.id === sectionId);
@@ -890,20 +906,13 @@ export function mountAnalyzer(root, studio) {
     ${
       tab === "animation"
         ? `<div class="an-toolbar">${button("detect", "Auto-detect", "scan")}<div class="an-grid-inputs">${input("Cols", "cols", s.grid.cols, "number", 'min="1" max="256"')}${input("Rows", "rows", s.grid.rows, "number", 'min="1" max="256"')}${button("grid", "Apply")}</div>${tiny("gridopts", "Margins and spacing", "sliders")}</div>
-    <div class="an-sheet-stage" tabindex="0" aria-label="Sprite sheet. Click cells to select frames."><canvas class="an-sheet-canvas" tabindex="0" aria-label="Frame selection grid"></canvas></div>
+    <div class="an-sheet-stage" tabindex="0" role="group" aria-label="Sprite sheet. Use the arrow keys to move between cells, and Space or Enter to select a frame."><canvas class="an-sheet-canvas" aria-label="Frame selection grid"></canvas></div>
     <div class="an-readout"><span data-selected></span><div class="an-row">${tiny("zoomout", "Zoom out", "minus")}<button data-a="fit" title="Fit sheet">Fit</button>${tiny("zoomin", "Zoom in", "plus")}<button data-a="width" title="Fit width">Width</button><button data-a="actual" title="Actual size">1:1</button></div></div>
     <div class="an-select-tools">${button("all", "Select all")}${button("none", "Clear selection")}${button("section", "Create section", "plus")}</div>`
         : tab === "combat"
           ? `<div class="an-toolbar"><b>Frame hitboxes</b><span class="an-filler"></span>${tiny("combatout", "Zoom out", "minus")}<button class="an-btn" data-a="combatfit">${Math.round(combatZoom * 100)}%</button>${tiny("combatin", "Zoom in", "plus")}</div>
     <div class="an-combat-stage" tabindex="0"><canvas class="an-combat-canvas" aria-label="Draw, move or resize a hitbox"></canvas></div>
-    <div class="an-combat-strip">${
-      sectionsFrames()
-        .map(
-          (i) =>
-            `<button class="${s.active === i ? "active" : ""}" data-frame="${i}">F${i + 1}${s.boxes[i] ? " ▪" : ""}</button>`,
-        )
-        .join("") || "Select frames in Animation to edit hitboxes."
-    }</div>
+    <div class="an-combat-strip">${combatFrameButtons()}</div>
     <p class="an-hint">Drag to draw a box. Drag inside to move it, or drag its corner to resize.</p>`
           : `<div class="an-toolbar"><b>Movement preview</b><span class="an-filler"></span>${button("stage-reset", "Reset position")}</div><div class="an-playground" tabindex="0" aria-label="Animation playground"><canvas></canvas></div>
     <div class="an-game-actions">${button("moveleft", "Left")}${button("jump", "Jump")}${button("moveright", "Right")}${button("exit-stage", "Close playground")}</div>
@@ -925,11 +934,41 @@ export function mountAnalyzer(root, studio) {
       ["reverse", "Reverse"],
     ])}`;
   }
+  function hitboxInspector() {
+    return `<section class="an-sub" data-hitbox-inspector>${panelTitle("box", "Hitbox inspector")}
+      <div data-box-empty><p class="an-emptyline">Draw a rectangle or add a hitbox and enter its coordinates.</p>${button("addbox", "Add hitbox", "plus")}</div>
+      <div data-box-fields hidden><div class="an-two">${["x", "y", "w", "h"].map((k) => input(k.toUpperCase(), "box-" + k, 0)).join("")}</div>
+      ${input("Hit type", "box-type", "", "text")}${input("Damage", "box-damage", 0)}<div class="an-two">${input("Knockback X", "box-kx", 0)}${input("Knockback Y", "box-ky", 0)}</div>
+      <div class="an-wrap">${button("copybox", "Copy to all")}${button("afterbox", "Copy to later frames")}${button("delbox", "Delete box")}</div></div>
+      ${button("clearboxes", "Clear all boxes")}</section>`;
+  }
+  function syncHitboxInspector(force = false) {
+    const panel = $("[data-hitbox-inspector]");
+    if (!panel || (!force && panel.dataset.frame === String(current.active)))
+      return;
+    panel.dataset.frame = current.active;
+    const b = current.boxes[current.active];
+    $("[data-box-empty]").hidden = !!b;
+    $("[data-box-fields]").hidden = !b;
+    $('[data-a="addbox"]').disabled =
+      !b && !sectionsFrames().includes(current.active);
+    $('[data-a="clearboxes"]').hidden = !Object.keys(current.boxes).length;
+    if (b) {
+      for (const k of ["x", "y", "w", "h", "type", "damage", "kx", "ky"])
+        $v("box-" + k).value = b[k];
+    }
+    for (const el of root.querySelectorAll(".an-combat-strip [data-frame]")) {
+      const id = +el.dataset.frame;
+      el.classList.toggle("active", current.active === id);
+      el.setAttribute("aria-pressed", String(current.active === id));
+      const label = "F" + (id + 1) + (current.boxes[id] ? " ▪" : "");
+      if (el.textContent !== label) el.textContent = label;
+    }
+  }
   function inspector(s) {
-    const b = s.boxes[s.active],
-      r = frameRect(s, 0);
+    const r = frameRect(s, 0);
     return `<aside class="an-right an-card"><div class="an-resizer right" data-resize="right" title="Resize inspector"></div><div class="an-inside">${preview(s)}
-    ${tab === "combat" ? `<section class="an-sub">${panelTitle("box", "Hitbox inspector")}${b ? `<div class="an-two">${["x", "y", "w", "h"].map((k) => input(k.toUpperCase(), "box-" + k, b[k])).join("")}</div>${input("Hit type", "box-type", b.type, "text")}${input("Damage", "box-damage", b.damage)}<div class="an-two">${input("Knockback X", "box-kx", b.kx)}${input("Knockback Y", "box-ky", b.ky)}</div><div class="an-wrap">${button("copybox", "Copy to all")}${button("afterbox", "Copy to later frames")}${button("delbox", "Delete box")}</div>` : '<p class="an-emptyline">Draw a rectangle on the current frame.</p>'}${Object.keys(s.boxes).length ? button("clearboxes", "Clear all boxes") : ""}</section>` : ""}
+    ${tab === "combat" ? hitboxInspector() : ""}
     <details class="an-fold"><summary>Alignment & preview</summary>${select(
       "Alignment axis",
       "axis",
@@ -1136,14 +1175,18 @@ export function mountAnalyzer(root, studio) {
       s = current;
     if (!f || !s) return;
     const ids = sequence(),
-      idx = Math.max(0, ids.indexOf(s.active)),
+      position = sequencePosition(ids),
+      idx = Math.max(0, position),
       offset = Math.max(0, Math.min(idx - 12, ids.length - 64));
     f.replaceChildren();
     ids.slice(offset, offset + 64).forEach((i, j) => {
       const b = document.createElement("button");
       b.dataset.frame = i;
+      b.dataset.position = offset + j;
       b.title = "Preview frame " + (i + 1);
-      b.className = i === s.active ? "active" : "";
+      const active = offset + j === position;
+      b.className = active ? "active" : "";
+      b.setAttribute("aria-pressed", String(active));
       const c = canvas(40, 40),
         r = frameRect(s, i),
         scale = Math.min(38 / r.w, 38 / r.h);
@@ -1273,6 +1316,7 @@ export function mountAnalyzer(root, studio) {
       previewPan.y,
       s.guide,
     );
+    syncHitboxInspector();
     const ids = sequence(),
       pos = sequencePosition(ids);
     $("[data-frameinfo]").textContent =
@@ -1295,11 +1339,20 @@ export function mountAnalyzer(root, studio) {
     if ($("[data-offset]"))
       $("[data-offset]").textContent =
         "Frame offset · " + o.x + ", " + o.y + " px";
-    root
-      .querySelectorAll(".an-filmstrip button")
-      .forEach((b) =>
-        b.classList.toggle("active", +b.dataset.frame === s.active),
-      );
+    const film = $(".an-filmstrip");
+    if (
+      pos >= 0 &&
+      film?.firstElementChild &&
+      (pos < +film.firstElementChild.dataset.position ||
+        pos > +film.lastElementChild.dataset.position)
+    )
+      filmstrip();
+    else
+      film?.querySelectorAll("button").forEach((b) => {
+        const active = +b.dataset.position === pos;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
   }
   function stageDraw(ts, dt = 0) {
     const c = $(".an-playground canvas"),
@@ -1410,23 +1463,26 @@ export function mountAnalyzer(root, studio) {
     prevT = ts;
     tickNeeded();
   }
-  function activeFrame(i, full = false) {
+  function activeFrame(i) {
     if (!current) return;
     current.active = clamp(i, 0, current.grid.cols * current.grid.rows - 1);
     play = false;
-    if (full || tab === "combat") render();
-    else {
-      refreshPreview();
-      filmstrip();
-      drawSheet();
-    }
+    refreshPreview();
+    drawSheet();
+    drawCombat();
   }
   function setSelection(ids, active) {
     const s = current;
     s.selected = sorted(ids);
     if (active !== undefined) s.active = active;
     sectionId = null;
+    $(".an-sec.active")?.classList.remove("active");
     play = false;
+    const strip = $(".an-combat-strip");
+    if (strip) {
+      strip.innerHTML = combatFrameButtons();
+      syncHitboxInspector(true);
+    }
     updatePixelHandoff();
     drawSheet();
     filmstrip();
@@ -1444,10 +1500,11 @@ export function mountAnalyzer(root, studio) {
       y = ((e.clientY - r.top) / r.height) * s.image.height;
     if (x < 0 || y < 0 || x >= s.image.width || y >= s.image.height) return -1;
     const g = s.grid,
-      stepX = (s.image.width - 2 * g.mx + g.gx) / g.cols,
-      stepY = (s.image.height - 2 * g.my + g.gy) / g.rows;
-    const col = Math.floor((x - g.mx) / stepX),
-      row = Math.floor((y - g.my) / stepY);
+      width = s.image.width - 2 * g.mx + g.gx,
+      height = s.image.height - 2 * g.my + g.gy;
+    // Frame edges in frameRect are floored to whole source pixels.
+    const col = Math.ceil(((Math.floor(x) - g.mx + 1) * g.cols) / width) - 1,
+      row = Math.ceil(((Math.floor(y) - g.my + 1) * g.rows) / height) - 1;
     if (col < 0 || col >= g.cols || row < 0 || row >= g.rows) return -1;
     const i = col + row * g.cols,
       fr = frameRect(s, i);
@@ -1508,6 +1565,10 @@ export function mountAnalyzer(root, studio) {
           return;
         }
         if (exportKind === "json" && group.length === 1) {
+          if (hitboxes.length) {
+            delete data.hitboxes;
+            data.hitboxData = hitboxes;
+          }
           download(jsonBlob(data), base + ".json");
           return;
         }
@@ -1667,7 +1728,7 @@ export function mountAnalyzer(root, studio) {
         );
         current.sections.push(sec);
         sectionId = id;
-        current.active = sec.frames[0];
+        current.active = sequence()[0];
         d.close();
         render();
       },
@@ -1693,13 +1754,17 @@ export function mountAnalyzer(root, studio) {
     if (saveBusy || !sheets.length) return;
     saveBusy = true;
     try {
+      const activeSheet = sheets.indexOf(current),
+        activeSection = sectionId;
       const collection = await Promise.all(
         sheets.map(async (s) => ({
           config: config(s),
           image: await png(s.image),
         })),
       );
-      await storeAction("readwrite", (s) => s.put({ name, collection }));
+      await storeAction("readwrite", (s) =>
+        s.put({ name, collection, activeSheet, activeSection }),
+      );
       savedName = name;
       await refreshSets();
       render();
@@ -1727,7 +1792,9 @@ export function mountAnalyzer(root, studio) {
     sheets.splice(0, sheets.length, ...replacement);
     savedName = name;
     multi.clear();
-    useSheet(sheets[0] || null);
+    useSheet(sheets[record.activeSheet] || sheets[0] || null);
+    if (current?.sections.some((sec) => sec.id === record.activeSection))
+      sectionId = record.activeSection;
     filesTab = "files";
     render();
     note("Loaded " + name + ".");
@@ -1816,10 +1883,16 @@ export function mountAnalyzer(root, studio) {
     if (!key || !s || el.closest("dialog")) return;
     const value = el.value,
       r = frameRect(s, 0);
-    if (key === "fps")
+    if (key === "fps") {
       for (const sh of groups()) sh.fps = clamp(num(value, 10), 0.1, 120);
-    else if (key === "mode") s.mode = value;
-    else if (key === "start" || key === "end") {
+      el.value = s.fps;
+    } else if (key === "mode") {
+      s.mode = value;
+      play = false;
+      updatePixelHandoff();
+      filmstrip();
+      refreshPreview();
+    } else if (key === "start" || key === "end") {
       for (const sh of groups()) {
         const n = sh.grid.cols * sh.grid.rows,
           a = clamp(Math.round(num($v("start").value, 1)) - 1, 0, n - 1),
@@ -1827,24 +1900,38 @@ export function mountAnalyzer(root, studio) {
         sh.selected = span(Math.abs(b - a) + 1).map((i) => Math.min(a, b) + i);
         sh.active = sh.selected[0];
       }
-      sectionId = null;
-      play = false;
+      setSelection(s.selected, s.active);
+      drawCombat();
     } else if (key === "ow" || key === "oh") {
       s[key] = clamp(Math.round(num(value, 1)), 1, 8192);
       if (s.linked) {
         if (key === "ow") s.oh = clamp(Math.round((s.ow * r.h) / r.w), 1, 8192);
         else s.ow = clamp(Math.round((s.oh * r.w) / r.h), 1, 8192);
       }
-    } else if (key === "name") s.name = value.trim() || s.original;
-    else if (key === "linked") s.linked = el.checked;
+      $v("ow").value = s.ow || r.w;
+      $v("oh").value = s.oh || r.h;
+    } else if (key === "name") {
+      s.name = el.value = value.trim() || s.original;
+      const label = $(".an-file.active .an-file-target b");
+      if (label) label.textContent = s.name;
+      const remove = $(".an-file.active [data-remove]");
+      if (remove) remove.setAttribute("aria-label", "Remove " + s.name);
+    } else if (key === "linked") s.linked = el.checked;
     else if (key === "block") block = +value;
-    else if (key === "colors")
+    else if (key === "colors") {
       colors = clamp(Math.round(num(value, 16)), 2, 256);
-    else if (key === "scope") exportScope = value;
+      el.value = colors;
+    } else if (key === "scope") exportScope = value;
     else if (key === "format") exportKind = value;
-    else if (key === "quality") s.quality = value;
-    else if (key === "previewSize") s.previewSize = +value;
-    else if (key === "scrub") {
+    else if (key === "quality") {
+      s.quality = value;
+      drawCombat();
+      refreshPreview();
+    } else if (key === "previewSize") {
+      s.previewSize = +value;
+      $(".an-preview").style.height = s.previewSize + "px";
+      refreshPreview();
+    } else if (key === "scrub") {
       const id = sequence()[+value];
       if (id !== undefined) {
         playPos = +value;
@@ -1855,14 +1942,20 @@ export function mountAnalyzer(root, studio) {
       const b = s.boxes[s.active];
       if (!b) return;
       const k = key.slice(4);
-      b[k] = k === "type" ? value : num(value);
+      b[k] =
+        k === "type"
+          ? value
+          : ["x", "y", "w", "h"].includes(k)
+            ? Math.round(num(value))
+            : num(value);
       const f = frameRect(s, s.active);
       b.x = clamp(b.x, 0, f.w - 1);
       b.y = clamp(b.y, 0, f.h - 1);
       b.w = clamp(b.w, 1, f.w - b.x);
       b.h = clamp(b.h, 1, f.h - b.y);
+      syncHitboxInspector(true);
+      drawCombat();
     } else return;
-    render();
   }
   async function action(a) {
     const s = current,
@@ -2131,12 +2224,43 @@ export function mountAnalyzer(root, studio) {
         s.oh = 0;
         render();
         break;
+      case "addbox": {
+        if (!sectionsFrames().includes(s.active)) break;
+        const r = frameRect(s, s.active);
+        const w = Math.max(1, Math.round(r.w / 2));
+        const h = Math.max(1, Math.round(r.h / 2));
+        s.boxes[s.active] = {
+          x: Math.floor((r.w - w) / 2),
+          y: Math.floor((r.h - h) / 2),
+          w,
+          h,
+          type: "attack",
+          damage: 1,
+          kx: 0,
+          ky: 0,
+        };
+        syncHitboxInspector(true);
+        drawCombat();
+        $v("box-x").focus();
+        break;
+      }
       case "copybox":
       case "afterbox": {
         const b = s.boxes[s.active];
         if (!b) break;
-        for (const i of sectionsFrames())
-          if (a === "copybox" || i >= s.active) s.boxes[i] = { ...b };
+        for (const i of sectionsFrames()) {
+          if (a === "afterbox" && i < s.active) continue;
+          const r = frameRect(s, i);
+          const x = Math.min(b.x, r.w - 1),
+            y = Math.min(b.y, r.h - 1);
+          s.boxes[i] = {
+            ...b,
+            x,
+            y,
+            w: Math.min(b.w, r.w - x),
+            h: Math.min(b.h, r.h - y),
+          };
+        }
         render();
         break;
       }
@@ -2233,7 +2357,11 @@ export function mountAnalyzer(root, studio) {
   let lastFileClick = { id: null, at: 0 },
     lastCellClick = { i: -1, at: 0 },
     lastRange = 0,
+    editPointer = null,
     resizeDrag = null;
+  root.addEventListener("focusin", (e) => {
+    if (play && e.target.closest("[data-hitbox-inspector]")) setPlay(false);
+  });
   root.addEventListener("change", handleChange);
   root.addEventListener("input", (e) => {
     if (e.target.dataset.v === "scrub" && current) {
@@ -2364,6 +2492,7 @@ export function mountAnalyzer(root, studio) {
         return;
       }
       if (d.frame !== undefined) {
+        if (d.position !== undefined) playPos = +d.position;
         activeFrame(+d.frame);
         return;
       }
@@ -2391,13 +2520,17 @@ export function mountAnalyzer(root, studio) {
     }
   });
   root.addEventListener("pointerdown", (e) => {
-    if (pan || !e.isPrimary) return;
+    if (pan || editPointer !== null || !e.isPrimary) return;
+    if (!e.target.matches(".an-sheet-canvas") || e.button !== 0 || e.shiftKey)
+      lastCellClick = { i: -1, at: 0 };
+    if (play && e.target.closest("[data-hitbox-inspector]")) setPlay(false);
     const transport = e.target.closest('[data-a="play"]');
     pressedTransport =
       transport && e.button === 0 ? { button: transport, start: !play } : null;
     const handle = e.target.closest("[data-resize]");
     if (handle) {
       e.preventDefault();
+      editPointer = e.pointerId;
       root.setPointerCapture(e.pointerId);
       resizeDrag = {
         side: handle.dataset.resize,
@@ -2437,6 +2570,8 @@ export function mountAnalyzer(root, studio) {
       const i = sheetCell(e);
       if (i < 0) return;
       e.preventDefault();
+      c.parentElement.focus({ preventScroll: true });
+      editPointer = e.pointerId;
       root.setPointerCapture(e.pointerId);
       const s = current,
         items = new Set(s.selected),
@@ -2451,10 +2586,11 @@ export function mountAnalyzer(root, studio) {
         );
         return;
       }
-      lastCellClick = { i, at: ts };
+      if (!e.shiftKey) lastCellClick = { i, at: ts };
       if (e.shiftKey) {
-        const from = Math.min(lastRange, i),
-          to = Math.max(lastRange, i);
+        const anchor = clamp(lastRange, 0, s.grid.cols * s.grid.rows - 1),
+          from = Math.min(anchor, i),
+          to = Math.max(anchor, i);
         for (let j = from; j <= to; j++) items.add(j);
         setSelection([...items], i);
       } else {
@@ -2473,8 +2609,10 @@ export function mountAnalyzer(root, studio) {
       const p = combatPoint(e);
       if (!p) return;
       e.preventDefault();
+      editPointer = e.pointerId;
       root.setPointerCapture(e.pointerId);
-      play = false;
+      if (play) setPlay(false);
+      c.parentElement.focus({ preventScroll: true });
       const b = current.boxes[current.active],
         v = c._view;
       const corner =
@@ -2492,6 +2630,7 @@ export function mountAnalyzer(root, studio) {
     }
   });
   root.addEventListener("pointermove", (e) => {
+    if (editPointer !== null && e.pointerId !== editPointer) return;
     if (resizeDrag) {
       const delta = e.clientX - resizeDrag.start;
       if (resizeDrag.side === "left")
@@ -2573,9 +2712,10 @@ export function mountAnalyzer(root, studio) {
     if (root.hasPointerCapture(e.pointerId))
       root.releasePointerCapture(e.pointerId);
   }
-  root.addEventListener("lostpointercapture", releasePan);
   function release(e) {
     if (pan && e.pointerId !== pan.pointerId) return;
+    if (editPointer !== null && e.pointerId !== editPointer) return;
+    editPointer = null;
     releasePan(e);
     if (resizeDrag) {
       try {
@@ -2594,8 +2734,9 @@ export function mountAnalyzer(root, studio) {
     }
   }
   root.addEventListener("pointerup", release);
+  root.addEventListener("lostpointercapture", release);
   root.addEventListener("pointercancel", (e) => {
-    pressedTransport = null;
+    if (e.isPrimary) pressedTransport = null;
     release(e);
   });
   root.addEventListener(

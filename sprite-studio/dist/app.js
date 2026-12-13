@@ -1,6 +1,6 @@
 import { icon, decorate } from "./icons.js";
 import { canvas, copyFrame, makeAnimation } from "./animation.js";
-import { readSession, saveSession } from "./session-store.js";
+import { readSession, saveSelection, saveSession } from "./session-store.js";
 const $ = (id) => document.getElementById(id),
   clamp = (x, min, max) => Math.max(min, Math.min(max, x)),
   pad = (n) => String(n).padStart(2, "0");
@@ -30,12 +30,12 @@ let undoStack = [],
   zoom = 2,
   grid = true,
   analyzer = null,
-  analyzerMount = null,
   truePixel = null,
-  truePixelMount = null,
+  navigation = 0,
   noticeTimer,
   savedTimer,
   revision = 0,
+  selectionToken,
   currentTool = "auto",
   sheetCache = null,
   popover = null,
@@ -99,11 +99,17 @@ function changed() {
 function scheduleSave() {
   if (!ready) return;
   const ticket = ++revision;
+  const token = (selectionToken = crypto
+    .getRandomValues(new Uint32Array(4))
+    .join("-"));
   clearTimeout(savedTimer);
   $("storage-status").textContent = "Saving workspace…";
   savedTimer = setTimeout(async () => {
     try {
-      await saveSession(snapshot(), () => ticket === revision);
+      await saveSession(
+        { ...snapshot(), selectionToken: token },
+        () => ticket === revision,
+      );
       if (ticket === revision)
         $("storage-status").textContent = "Saved on this device";
     } catch {
@@ -112,6 +118,17 @@ function scheduleSave() {
           "Session storage unavailable · export to keep your work";
     }
   }, 420);
+}
+function rememberSelection() {
+  if (!ready) return;
+  if (!selectionToken) {
+    scheduleSave();
+    return;
+  }
+  const token = selectionToken;
+  saveSelection(token, state.frameIndex).catch(() => {
+    if (token === selectionToken) scheduleSave();
+  });
 }
 function travel(forward) {
   const from = forward ? redoStack : undoStack,
@@ -191,12 +208,14 @@ function defaultZoom() {
   return available / Math.max(f.width, f.height);
 }
 async function processing(name, ...args) {
+  const ticket = navigation;
   const ui = await import("./processing-ui.js");
-  return ui[name](studio, ...args);
+  if (ticket === navigation) return ui[name](studio, ...args);
 }
 async function openGeneration(prompt = "", options = {}) {
+  const ticket = navigation;
   const { openGeneration: open } = await import("./generation.js");
-  return open(prompt, options, studio);
+  if (ticket === navigation) return open(prompt, options, studio);
 }
 const studio = {
   getSourceClip: () => state.sourceClip,
@@ -275,7 +294,7 @@ function renderTimeline() {
     btn.draggable = true;
     btn.setAttribute(
       "aria-label",
-      "Frame " + (i + 1) + (state.disabled.includes(i) ? ", excluded" : ""),
+      "Frame " + pad(i + 1) + (state.disabled.includes(i) ? ", excluded" : ""),
     );
     btn.title =
       "Frame " + (i + 1) + " · Drag to reorder, right-click for actions";
@@ -402,6 +421,10 @@ function draw() {
   surface.style.transform =
     view === "scene" ? "translateX(" + sceneX + "px)" : "";
   $("zoom-level").textContent = Math.round(scale * 100) + "%";
+  $("zoom-level").setAttribute(
+    "aria-label",
+    $("zoom-level").textContent + ", reset zoom",
+  );
   $("stage-size").textContent =
     (sheet?.w ?? frame.width) + " × " + (sheet?.h ?? frame.height) + " px";
   $("frame-tag").textContent =
@@ -440,13 +463,16 @@ function renderAll() {
 }
 function stop() {
   clearTimeout(timer);
+  if (isPlaying) rememberSelection();
   isPlaying = false;
   $("play").innerHTML = icon("play", 15);
   $("play").title = "Play animation (Space)";
   $("play").setAttribute("aria-label", "Play animation");
 }
 function selectFrame(index, scroll = false) {
+  const previous = state.frameIndex;
   state.frameIndex = clamp(index, 0, state.frames.length - 1);
+  if (!isPlaying && state.frameIndex !== previous) rememberSelection();
   draw();
   if (scroll) {
     const item = $("frame-strip").children[state.frameIndex],
@@ -461,10 +487,13 @@ function selectFrame(index, scroll = false) {
 }
 function step(direction, wrap = true) {
   const a = activeIndices();
-  let j = a.indexOf(state.frameIndex) + direction;
-  if (!a.length) return false;
-  if (!wrap && (j < 0 || j >= a.length)) return false;
-  selectFrame(a[(j + a.length) % a.length], true);
+  const next =
+    direction > 0
+      ? (a.find((i) => i > state.frameIndex) ?? (wrap ? a[0] : undefined))
+      : (a.findLast((i) => i < state.frameIndex) ??
+        (wrap ? a.at(-1) : undefined));
+  if (next === undefined) return false;
+  selectFrame(next, true);
   return true;
 }
 function play() {
@@ -512,13 +541,15 @@ function applySettings(motion, count, size, width, height) {
     state.isFox,
   );
   history();
+  if (next.length !== state.frames.length) {
+    state.disabled = [];
+    state.frameIndex = 0;
+  }
   state.frames = next;
   state.motion = motion;
   state.size = size;
   state.outW = width || source.width;
   state.outH = height || source.height;
-  state.disabled = [];
-  state.frameIndex = 0;
   zoom = defaultZoom();
   changed();
 }
@@ -679,11 +710,32 @@ function popup(anchor, items) {
     b.append(document.createTextNode(label));
     b.onclick = safeRun(() => {
       closePopup();
+      anchor.focus({ preventScroll: true });
       return fn();
     });
     p.append(b);
   });
   document.body.append(p);
+  p.addEventListener("keydown", (event) => {
+    const items = [...p.children];
+    const at = items.indexOf(document.activeElement);
+    if (event.key === "Tab" || event.key === "Escape") {
+      closePopup();
+      anchor.focus({ preventScroll: true });
+      if (event.key === "Escape") event.preventDefault();
+    } else {
+      const next = {
+        ArrowDown: (at + 1) % items.length,
+        ArrowUp: (at - 1 + items.length) % items.length,
+        Home: 0,
+        End: items.length - 1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      items[next].focus();
+    }
+    event.stopPropagation();
+  });
   const r = anchor.getBoundingClientRect();
   p.style.left =
     clamp(r.right - p.offsetWidth, 6, innerWidth - p.offsetWidth - 6) + "px";
@@ -898,9 +950,10 @@ const fromHash = () =>
   Object.keys(routes).find((key) => routes[key].hash === location.hash) ||
   "auto";
 async function switchTool(tool, transfer = false) {
+  const ticket = ++navigation;
+  if (tool !== currentTool)
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
   currentTool = tool;
-  if (tool !== "auto")
-    document.querySelector("dialog[data-auto-crop][open]")?.close();
   closePopup();
   stop();
   for (const [key, route] of Object.entries(routes)) {
@@ -913,38 +966,29 @@ async function switchTool(tool, transfer = false) {
   if (tool !== "analyzer") analyzer?.onHide?.();
   if (tool !== "pixel") truePixel?.onHide?.();
   document.title = routes[tool].name + " · Sprite Foundry";
-  if (location.hash !== routes[tool].hash)
-    window.history.replaceState(null, "", routes[tool].hash);
+  if (location.hash !== routes[tool].hash) {
+    if (transfer) window.history.pushState(null, "", routes[tool].hash);
+    else window.history.replaceState(null, "", routes[tool].hash);
+  }
   if (tool === "analyzer") {
-    const existing = !!analyzerMount;
-    if (!existing)
-      analyzerMount = import("./analyzer.js")
-        .then(({ mountAnalyzer }) => mountAnalyzer($("analyzer-page"), studio))
-        .catch((e) => {
-          analyzerMount = null;
-          throw e;
-        });
-    analyzer = await analyzerMount;
+    const existing = !!analyzer;
+    if (!existing) {
+      const { mountAnalyzer } = await import("./analyzer.js");
+      if (ticket !== navigation) return;
+      analyzer = mountAnalyzer($("analyzer-page"), studio);
+    }
     if (Array.isArray(transfer)) await analyzer.importClips(transfer);
     else if (existing && transfer) await analyzer.importStudio();
+    else if (existing) analyzer.refresh();
   } else if (tool === "pixel") {
-    const existing = !!truePixelMount;
     const clip = transfer?.frames?.length ? transfer : null;
-    if (!existing)
-      truePixelMount = import("./true-pixel.js")
-        .then(({ mountTruePixel }) =>
-          mountTruePixel($("true-pixel-page"), studio, clip),
-        )
-        .catch((e) => {
-          truePixelMount = null;
-          throw e;
-        });
-    truePixel = await truePixelMount;
-    if (existing) {
-      if (clip) truePixel.importClip(clip);
-      else if (transfer) truePixel.importStudio();
-      else truePixel.refresh();
-    }
+    if (!truePixel) {
+      const { mountTruePixel } = await import("./true-pixel.js");
+      if (ticket !== navigation) return;
+      truePixel = mountTruePixel($("true-pixel-page"), studio, clip);
+    } else if (clip) truePixel.importClip(clip);
+    else if (transfer) truePixel.importStudio();
+    else truePixel.refresh();
   } else requestAnimationFrame(draw);
 }
 let sceneX = 0,
@@ -1191,7 +1235,9 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener(
   "hashchange",
-  safeRun(() => switchTool(fromHash())),
+  safeRun(() => {
+    if (ready) return switchTool(fromHash());
+  }),
 );
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stop();
@@ -1201,9 +1247,10 @@ async function init() {
   try {
     record = await readSession();
   } catch {}
-  if (record?.frames?.length && record?.sources?.length)
+  if (record?.frames?.length && record?.sources?.length) {
     state = { ...state, ...record };
-  else {
+    selectionToken = record.selectionToken;
+  } else {
     const img = new Image();
     img.src = "./assets/ember-fox.png";
     await img.decode();

@@ -93,7 +93,10 @@ const colorString = (rgb) =>
   "#" + rgb.map((n) => n.toString(16).padStart(2, "0")).join("");
 function getProfiles() {
   try {
-    return JSON.parse(localStorage.getItem("sf.truepixel.profiles") || "{}");
+    const data = JSON.parse(
+      localStorage.getItem("sf.truepixel.profiles") || "{}",
+    );
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
   } catch {
     return {};
   }
@@ -329,7 +332,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
   let settings = { ...pixelDefaults },
     frames = [],
     originals = [],
-    cropDialog = null,
+    toolDialog = null,
     name = "Sprite",
     sourceClip = null,
     index = 0,
@@ -551,8 +554,9 @@ export function mountTruePixel(root, studio, initialClip = null) {
     button("restore").disabled = !excluded.size;
     button("crop").disabled = !has;
     button("undoCrop").hidden = !cropHistory.length;
-    for (const a of ["showcase", "editor", "analyzer", "export"])
+    for (const a of ["editor", "analyzer", "export"])
       button(a).disabled = !any || !!busy;
+    button("showcase").disabled = !any || !!busy || excluded.has(index);
     for (const a of ["prev", "next", "play"]) button(a).disabled = !has || !any;
     q("[data-count]").textContent =
       included().length + " / " + frames.length + " frames";
@@ -743,7 +747,11 @@ export function mountTruePixel(root, studio, initialClip = null) {
       canvas.width = 1;
       canvas.height = 1;
       dim.textContent =
-        key === "output" && frames.length ? "Awaiting conversion" : "";
+        key === "output" && frames.length
+          ? excluded.has(index)
+            ? "Excluded frame"
+            : "Awaiting conversion"
+          : "";
       return;
     }
     if (canvas.width !== src.width || canvas.height !== src.height) {
@@ -861,7 +869,11 @@ export function mountTruePixel(root, studio, initialClip = null) {
         b.type = "button";
         b.className = "tp-thumb";
         b.dataset.frame = n;
-        b.setAttribute("aria-label", "Frame " + (n + 1));
+        const number = String(n + 1).padStart(2, "0");
+        b.setAttribute(
+          "aria-label",
+          "Frame " + number + (excluded.has(n) ? ", excluded" : ""),
+        );
         b.title =
           "Frame " +
           (n + 1) +
@@ -874,7 +886,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           h = Math.max(1, Math.round(f.height * ratio));
         g.drawImage(f, (42 - w) / 2, (42 - h) / 2, w, h);
         const txt = document.createElement("span");
-        txt.textContent = String(n + 1).padStart(2, "0");
+        txt.textContent = number;
         b.append(c, txt);
         return b;
       }),
@@ -910,7 +922,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     dirty({ preview: true });
   }
   function openCrop() {
-    if (!frames.length || cropDialog?.open) return;
+    if (!frames.length || toolDialog?.open) return;
     stop();
     const editing = frames;
     const dialog = openFrameCrop({
@@ -932,14 +944,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
         );
       },
     });
-    cropDialog = dialog;
-    dialog.addEventListener(
-      "close",
-      () => {
-        if (cropDialog === dialog) cropDialog = null;
-      },
-      { once: true },
-    );
+    ownDialog(dialog);
   }
   function undoCrop() {
     const edit = cropHistory.at(-1);
@@ -960,9 +965,17 @@ export function mountTruePixel(root, studio, initialClip = null) {
     replaceCroppedFrames(next, edit.previousAspect);
     studio.notify?.("Crop undone.");
   }
-  function source(fs, title, fps, loop = true, clip = null) {
+  function source(
+    fs,
+    title,
+    fps,
+    loop = true,
+    clip = null,
+    importDialog = null,
+  ) {
     if (!fs?.length) return;
-    if (cropDialog?.open) cropDialog.close();
+    if (toolDialog?.open && toolDialog !== importDialog) toolDialog.close();
+    stopPicking();
     cropHistory.length = 0;
     busy?.abort();
     stop();
@@ -997,7 +1010,10 @@ export function mountTruePixel(root, studio, initialClip = null) {
       settings.loop = v.loop ?? settings.loop;
       fields();
     },
-    importFrames: (fs, n) => source(fs, n, 30),
+    importFrames: (fs, n) => {
+      if (!active) throw new DOMException("Import canceled.", "AbortError");
+      source(fs, n, 30, true, null, toolDialog);
+    },
     notify: (m) => studio.notify?.(m),
   };
   const importStudio = () => {
@@ -1026,7 +1042,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
       getAllFrames: () => out,
       getName: () => safeName(name) + "-pixel",
       getFPS: () => settings.fps,
-      getCurrentIndex: () => Math.max(0, included().indexOf(index)),
+      getCurrentIndex: () => included().indexOf(index),
       getProjectState: () => ({
         fps: settings.fps,
         loop: settings.loop,
@@ -1058,6 +1074,16 @@ export function mountTruePixel(root, studio, initialClip = null) {
     };
     played = setTimeout(tick, 1000 / settings.fps);
   }
+  function ownDialog(dialog) {
+    toolDialog = dialog;
+    dialog?.addEventListener(
+      "close",
+      () => {
+        if (toolDialog === dialog) toolDialog = null;
+      },
+      { once: true },
+    );
+  }
   function modal(title) {
     const d = document.createElement("dialog");
     d.className = "tp-dialog";
@@ -1072,6 +1098,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     d.querySelector("[data-do=close]").onclick = () => d.close();
     d.addEventListener("close", () => d.remove(), { once: true });
     d.showModal();
+    ownDialog(d);
     return { d, host: d.querySelector(".tp-dialog-body") };
   }
   function profiles() {
@@ -1147,14 +1174,15 @@ export function mountTruePixel(root, studio, initialClip = null) {
     if (!(await convert())) return;
     const { d, host } = modal("Export pixel art"),
       framesOut = saveAdapter().getFrames(),
-      f = output.get(index) || framesOut[0],
+      f = output.get(index),
       scale = settings.scale;
+    const info = f
+      ? f.width + " × " + f.height + " px"
+      : "Frame " + (index + 1) + " is excluded";
     host.innerHTML =
       '<p class="tp-meta">' +
-      f.width +
-      " × " +
-      f.height +
-      " px · " +
+      info +
+      " · " +
       framesOut.length +
       ' frames</p><div class="tp-exportgrid">' +
       btn("raw", "Current PNG · 1×", "image") +
@@ -1163,13 +1191,17 @@ export function mountTruePixel(root, studio, initialClip = null) {
       btn("zip", "Individual PNGs (ZIP)", "library") +
       btn("extra", "More export options", "settings") +
       "</div>";
+    for (const button of host.querySelectorAll(
+      '[data-do="raw"], [data-do="scaled"]',
+    ))
+      button.disabled = !f;
     host.onclick = async (e) => {
       const a = e.target.closest("[data-do]")?.dataset.do;
       if (!a) return;
       try {
         if (a === "extra") {
           d.close();
-          openExportDialog(saveAdapter());
+          ownDialog(openExportDialog(saveAdapter()));
           return;
         }
         const only = ["raw", "scaled"].includes(a);
@@ -1187,10 +1219,10 @@ export function mountTruePixel(root, studio, initialClip = null) {
     };
   }
   async function showcase() {
-    if (!(await convert())) return;
+    if (!(await convert()) || !output.has(index)) return;
     const { d, host } = modal("Pixel art showcase");
     const sourceFrame = frames[index],
-      final = output.get(index) || output.values().next().value;
+      final = output.get(index);
     host.innerHTML =
       '<canvas class="tp-reel" width="540" height="960"></canvas><p class="tp-meta" role="status">Preparing comparisons…</p>' +
       btn("record", "Download WebM", "download", "tp-primary");
@@ -1391,7 +1423,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           undoCrop();
           break;
         case "import":
-          openImportDialog(localImport);
+          ownDialog(openImportDialog(localImport));
           break;
         case "studio":
           importStudio();
@@ -1607,6 +1639,10 @@ export function mountTruePixel(root, studio, initialClip = null) {
   const previewSize = new ResizeObserver(layoutComparison);
   previewSize.observe(stageSource.parentElement);
   previewSize.observe(stageResult.parentElement);
+  function stopPicking() {
+    picking = false;
+    root.classList.remove("tp-picking");
+  }
   function endPan(event) {
     if (!drag || (event && event.pointerId !== drag.id)) return;
     const id = drag.id;
@@ -1637,8 +1673,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
       stageSource.parentElement.contains(e.target)
     ) {
       e.preventDefault();
-      picking = false;
-      root.classList.remove("tp-picking");
+      stopPicking();
       const r = stageSource.getBoundingClientRect(),
         x = Math.floor(((e.clientX - r.left) * stageSource.width) / r.width),
         y = Math.floor(((e.clientY - r.top) * stageSource.height) / r.height);
@@ -1699,7 +1734,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
   root.addEventListener("drop", (e) => {
     if (e.dataTransfer.files.length) {
       e.preventDefault();
-      openImportDialog(localImport, [...e.dataTransfer.files]);
+      ownDialog(openImportDialog(localImport, [...e.dataTransfer.files]));
     }
   });
   fields();
@@ -1711,7 +1746,8 @@ export function mountTruePixel(root, studio, initialClip = null) {
     importClip,
     onHide() {
       active = false;
-      if (cropDialog?.open) cropDialog.close();
+      if (toolDialog?.open) toolDialog.close();
+      stopPicking();
       endPan();
       stop();
       clearTimeout(debounce);

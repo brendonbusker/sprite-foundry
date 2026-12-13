@@ -281,6 +281,11 @@
   font-family: var(--a-mono);
   font-size: 0.7rem;
 }
+.an-file.active .an-file-target small,
+.an-sec.active small,
+.an-filmstrip button.active span {
+  color: #534b67;
+}
 .an-file-pic {
   display: grid;
   place-items: center;
@@ -853,6 +858,8 @@
   .an-left .an-side-actions {
     padding: 0;
     gap: 4px;
+    flex-wrap: wrap;
+    max-width: calc(100% - 13px);
   }
   .an-left .an-sub {
     padding: 8px 12px;
@@ -887,6 +894,10 @@
   .an-heading {
     margin-bottom: 13px;
     gap: 10px;
+  }
+  .an-heading .an-row {
+    flex-wrap: wrap;
+    min-width: 0;
   }
   .an-heading .an-btn {
     min-height: 33px;
@@ -930,5 +941,16 @@
   }
   .an-film-strip {
     max-width: 100%;
+  }
+}
+@media (max-width: 360px) {
+  .an-main > .an-tabs {
+    padding-inline: 4px;
+    gap: 0;
+  }
+  .an-main > .an-tabs button {
+    flex: 1;
+    padding-inline: 3px;
+    gap: 4px;
   }
 }

@@ -234,9 +234,12 @@ async function gifFrames(file, options) {
     surface = newCanvas(width, height),
     g = ctx(surface),
     frames = [];
+  let duration = 0;
   for (let i = 0; i < count; i++) {
     options.signal?.throwIfAborted();
     const info = reader.frameInfo(i);
+    // Browsers display GIFs with zero or one centisecond of delay for 100 ms.
+    duration += (info.delay < 2 ? 10 : info.delay) / 100;
     const previous = info.disposal === 3 ? pixels.slice() : null;
     reader.decodeAndBlitFrameRGBA(i, pixels);
     if (i % step === 0) {
@@ -254,6 +257,13 @@ async function gifFrames(file, options) {
     options.onProgress?.(i + 1, count);
     if (i % 8 === 0) await pause();
   }
+  if (count > 1)
+    options.onClipInfo?.({
+      start: 0,
+      end: duration,
+      count: frames.length,
+      fps: frames.length / duration,
+    });
   return frames;
 }
 async function animatedImage(file, options, type) {
@@ -269,22 +279,41 @@ async function animatedImage(file, options, type) {
     if (count < 2) return null;
     const step = Math.max(1, whole(options.step, 1));
     const frames = [];
-    for (let i = 0; i < count; i += step) {
+    let startTime = 0,
+      duration = 0;
+    for (let i = 0; i < count; i++) {
+      const keep = i % step === 0;
+      if (!keep && i !== count - 1) continue;
       options.signal?.throwIfAborted();
       const { image } = await decoder.decode({ frameIndex: i });
       try {
-        const [w, h] = scaledSize(
-          image.displayWidth,
-          image.displayHeight,
-          options.maxSide || 0,
-        );
-        checkSequence(Math.ceil(count / step), Math.ceil(count / step) * w * h);
-        frames.push(copySurface(image, w, h));
+        if (i === 0) startTime = image.timestamp;
+        if (i === count - 1 && image.duration > 0)
+          duration = (image.timestamp + image.duration - startTime) / 1e6;
+        if (keep) {
+          const [w, h] = scaledSize(
+            image.displayWidth,
+            image.displayHeight,
+            options.maxSide || 0,
+          );
+          checkSequence(
+            Math.ceil(count / step),
+            Math.ceil(count / step) * w * h,
+          );
+          frames.push(copySurface(image, w, h));
+        }
       } finally {
         image.close();
       }
       options.onProgress?.(Math.min(count, i + step), count);
     }
+    if (duration > 0)
+      options.onClipInfo?.({
+        start: 0,
+        end: duration,
+        count: frames.length,
+        fps: frames.length / duration,
+      });
     return frames;
   } finally {
     decoder.close();

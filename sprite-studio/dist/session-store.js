@@ -5,8 +5,21 @@ function database() {
       const request = indexedDB.open("sprite-foundry-session", 1);
       request.onupgradeneeded = () =>
         request.result.createObjectStore("sessions");
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          connection = null;
+        };
+        db.onclose = () => {
+          connection = null;
+        };
+        resolve(db);
+      };
       request.onerror = () => reject(request.error);
+    }).catch((error) => {
+      connection = null;
+      throw error;
     });
   return connection;
 }
@@ -37,17 +50,40 @@ export async function saveSession(record, stillCurrent) {
     tx.onabort = tx.onerror = () => reject(tx.error);
   });
 }
+// Selecting a frame only writes its index. The token ties that index to the
+// saved edit, including when two tabs have different animations open.
+export async function saveSelection(token, frameIndex) {
+  const db = await database();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction("sessions", "readwrite");
+    tx.objectStore("sessions").put({ token, frameIndex }, "selection");
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+}
 export async function readSession() {
   const db = await database();
-  const record = await new Promise((resolve, reject) => {
-    const request = db
-      .transaction("sessions")
-      .objectStore("sessions")
-      .get("current");
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+  const store = db.transaction("sessions").objectStore("sessions");
+  const read = (key) =>
+    new Promise((resolve, reject) => {
+      const request = store.get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  const [record, selection] = await Promise.all([
+    read("current"),
+    read("selection"),
+  ]);
   if (!record?.frames?.length) return null;
+  if (
+    selection &&
+    selection.token === record.selectionToken &&
+    Number.isInteger(selection.frameIndex)
+  )
+    record.frameIndex = Math.max(
+      0,
+      Math.min(record.frames.length - 1, selection.frameIndex),
+    );
   const cache = new Map();
   function decode(blob) {
     if (!cache.has(blob))

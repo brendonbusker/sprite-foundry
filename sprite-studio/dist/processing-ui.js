@@ -51,7 +51,7 @@ function dialog(title, content, primary, options = {}) {
   d.className = "px-dialog" + (options.wide ? " px-wide" : "");
   d.setAttribute("aria-labelledby", id);
   d.innerHTML = `<div class="px-heading"><h2 id="${id}">${title}</h2><button type="button" class="px-x" aria-label="Close">${closeIcon}</button></div>
-  <form class="px-form"><div class="px-body">${content}</div><div class="px-status" role="status" aria-live="polite" hidden></div><footer class="px-foot"><button type="button" class="px-button px-cancel">Close</button>${primary ? `<button type="submit" class="px-button px-primary">${primary}</button>` : ""}</footer></form>`;
+  <form class="px-form" novalidate><div class="px-body">${content}</div><div class="px-status" role="status" aria-live="polite" hidden></div><footer class="px-foot"><button type="button" class="px-button px-cancel">Close</button>${primary ? `<button type="submit" class="px-button px-primary">${primary}</button>` : ""}</footer></form>`;
   document.body.append(d);
   const form = d.querySelector("form"),
     info = d.querySelector(".px-status"),
@@ -91,7 +91,14 @@ function dialog(title, content, primary, options = {}) {
     info.classList.toggle("px-error", error);
   }
   async function run(task) {
-    if (busy || !form.reportValidity()) return;
+    if (busy) return;
+    const invalid = [...form.elements].find(
+      (el) => !el.closest("[hidden]") && el.willValidate && !el.validity.valid,
+    );
+    if (invalid) {
+      invalid.reportValidity();
+      return;
+    }
     busy = true;
     d.classList.add("px-busy");
     form.setAttribute("aria-busy", "true");
@@ -116,16 +123,16 @@ function dialog(title, content, primary, options = {}) {
       disabled.forEach((el) => (el.disabled = false));
     }
   }
-  const read = () =>
+  const read = (activeOnly = false) =>
     Object.fromEntries(
       [...form.elements]
-        .filter((el) => el.name)
+        .filter((el) => el.name && (!activeOnly || !el.closest("[hidden]")))
         .map((el) => [el.name, el.type === "checkbox" ? el.checked : el.value]),
     );
   const submit = (fn) =>
     (form.onsubmit = (e) => {
       e.preventDefault();
-      const v = read();
+      const v = read(true);
       run(() => fn(v));
     });
   return {
@@ -795,9 +802,8 @@ export function openExportDialog(studio) {
   }
   const metadata = studio.getProjectState?.() || {},
     sourceClip = studio.getSourceClip?.(),
-    currentFrame =
-      allOf(studio)[studio.getCurrentIndex?.() ?? metadata.frameIndex ?? 0] ||
-      frames[0],
+    currentIndex = studio.getCurrentIndex?.() ?? metadata.frameIndex ?? 0,
+    currentFrame = allOf(studio)[currentIndex],
     w = Math.max(...frames.map((f) => f.width)),
     h = Math.max(...frames.map((f) => f.height));
   const content = `<div class="px-export-card"><div class="px-preview"></div><div><b data-export-name></b><p>${frames.length} ${frames.length === 1 ? "frame" : "frames"} · ${w} × ${h} px</p></div></div>
@@ -813,7 +819,7 @@ export function openExportDialog(studio) {
           ["json", "JSON atlas manifest"],
           ["zip", "Individual PNG frames (.zip)"],
           ["gif", "Animated GIF"],
-          ["frame", "Current frame (.png)"],
+          ...(currentFrame ? [["frame", "Current frame (.png)"]] : []),
           ["pack", "Full asset pack (.zip)"],
           ...(sourceClip?.file
             ? [
@@ -938,7 +944,7 @@ export function openExportDialog(studio) {
 export function openLibraryDialog(studio) {
   const ui = dialog(
     "Sprite library",
-    `<div class="px-save-box">${field("Save current sprite as", "saveName", '<input name="saveName" type="text" maxlength="120" autocomplete="off">')}<button class="px-button px-primary" type="button" data-job="save">Save sprite</button></div>
+    `<div class="px-save-box">${field("Save Auto Sprite animation as", "saveName", '<input name="saveName" type="text" maxlength="120" autocomplete="off">')}<button class="px-button px-primary" type="button" data-job="save">Save sprite</button></div>
     <div class="px-library-head"><strong data-counter>Saved sprites</strong><label title="Gallery card size">Card size <input aria-label="Gallery card size" type="range" min="135" max="245" value="170"></label></div>
     <div data-batch hidden class="px-batch"><span></span><button class="px-button" type="button" data-job="merge">Open as sequence</button><button class="px-button" type="button" data-job="analyze">Open in Analyzer</button><button class="px-button" type="button" data-job="download">Download sheets</button><button class="px-button" type="button" data-job="pack">Export pack</button></div>
     <div class="px-shelf">Loading saved sprites…</div>`,

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Animated GIF import and export</title>
+  <h1>Animated GIF import and export</h1>
+  <p>
+    Run <code>python3 -m http.server 8000</code> from
+    <code>sprite-studio</code> and open
+    <a href="http://localhost:8000/tests/animation-io.html"
+      >localhost:8000/tests/animation-io.html</a
+    >.
+  </p>
+  <p id="status" role="status">Checking generated sprites…</p>
+  <script type="module">
+    import {
+      exportFrames,
+      importFiles,
+      newCanvas,
+      packSheet,
+    } from "../dist/pipeline.js";
+
+    function assert(ok, message) {
+      if (!ok) throw Error(message);
+    }
+    const status = document.querySelector("#status");
+    try {
+      const frames = ["#ff0000", "#00ff00", "#0000ff", "#ffffff"].map(
+        (color, i) => {
+          const frame = newCanvas(8, 6);
+          const ctx = frame.getContext("2d");
+          ctx.fillStyle = color;
+          ctx.fillRect(i + 1, 1, 2, 3);
+          return frame;
+        },
+      );
+      const { blob } = await exportFrames(frames, {
+        format: "gif",
+        fps: 5,
+        download: false,
+      });
+      const file = new File([blob], "moving.gif", { type: "image/gif" });
+      const pixels = (f) =>
+        f.getContext("2d").getImageData(0, 0, f.width, f.height).data;
+      for (const step of [1, 2]) {
+        let timing;
+        const result = await importFiles([file], {
+          step,
+          onClipInfo: (info) => {
+            timing = info;
+          },
+        });
+        assert(result.length === 4 / step, "Imported frame count is incorrect");
+        assert(
+          timing?.fps === 5 / step && timing.end === 0.8,
+          "Lost encoded GIF timing",
+        );
+        result.forEach((frame, i) => {
+          const expected = pixels(frames[i * step]);
+          assert(
+            pixels(frame).every((byte, n) => byte === expected[n]),
+            "Changed an imported pixel",
+          );
+        });
+        const { manifest } = packSheet(result, {
+          fps: timing.fps,
+          columns: 2,
+          loop: false,
+        });
+        const duration = manifest.frames.reduce(
+          (sum, frame) => sum + frame.duration,
+          0,
+        );
+        assert(
+          duration === 800 && manifest.meta.loop === false,
+          "Exported atlas timing is incorrect",
+        );
+      }
+      status.dataset.result = "passed";
+      status.textContent =
+        "Passed GIF frame order, transparency, native FPS, frame skipping and atlas duration.";
+    } catch (error) {
+      status.dataset.result = "failed";
+      status.textContent = "Failed — " + error.message;
+    }
+  </script>
+</html>
