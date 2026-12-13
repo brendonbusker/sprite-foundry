@@ -39,6 +39,7 @@ export const presets = {
     [255, 255, 255],
   ],
 };
+export const maxGapFillArea = 10;
 export const pixelDefaults = {
   width: 64,
   height: 64,
@@ -623,8 +624,30 @@ function enclosedGap(image, start, limit, neighbors) {
   return gap;
 }
 
-export function fillTinyGaps(image, maxArea) {
-  const limit = Math.min(4, Math.trunc(maxArea));
+// The middle of a larger hole can have no adjacent artwork. Only original
+// opaque perimeter pixels at the shortest distance get a vote for that cell.
+function nearestBoundaryOffsets(cell, gap, width, neighbors) {
+  const closest = new Set();
+  let distance = Infinity;
+  const x = cell % width, y = Math.floor(cell / width);
+  for (const member of gap) {
+    for (const [step] of neighbors) {
+      const p = member + step;
+      if (gap.has(p)) continue;
+      const dx = p % width - x, dy = Math.floor(p / width) - y;
+      const squared = dx * dx + dy * dy;
+      if (squared < distance) {
+        closest.clear();
+        distance = squared;
+      }
+      if (squared === distance) closest.add(p - cell);
+    }
+  }
+  return Array.from(closest, (offset) => [offset, 1]);
+}
+
+export function fillTinyGaps(image, maxArea, offsets) {
+  const limit = Math.min(maxGapFillArea, Math.trunc(maxArea));
   if (!(limit > 0)) return 0;
   const { data, width, height } = image;
   const neighbors = [
@@ -641,8 +664,12 @@ export function fillTinyGaps(image, maxArea) {
       if (!gap) continue;
       for (const cell of gap) {
         const votes = new Map();
-        let bestScore = 0, donor = 0;
-        for (const [step, weight] of neighbors) {
+        const candidates =
+          gap.size > neighbors.length && neighbors.every(([step]) => gap.has(cell + step))
+            ? nearestBoundaryOffsets(cell, gap, width, neighbors)
+            : neighbors;
+        let bestScore = 0, donor;
+        for (const [step, weight] of candidates) {
           const neighbor = cell + step;
           // Vote with original swatches, even while filling a multi-pixel gap.
           if (gap.has(neighbor)) continue;
@@ -656,6 +683,7 @@ export function fillTinyGaps(image, maxArea) {
           }
         }
         data.set(data.subarray(donor, donor + 4), 4 * cell);
+        offsets?.push(cell);
       }
       filled += gap.size;
     }
@@ -663,7 +691,7 @@ export function fillTinyGaps(image, maxArea) {
   return filled;
 }
 
-function paintResult(frame, image, removed, hardAlpha, gapFillMaxArea) {
+function paintResult(frame, image, removed, hardAlpha, gapFillMaxArea, offsets) {
   if (removed.size) {
     // At partial opacity the browser's premultiplied canvas can round RGB.
     // Match what the eyedropper samples, keeping other pixels' original bytes.
@@ -676,10 +704,20 @@ function paintResult(frame, image, removed, hardAlpha, gapFillMaxArea) {
         image.data.fill(0, i, i + 4);
     }
   }
-  const filled = fillTinyGaps(image, gapFillMaxArea);
+  const filled = fillTinyGaps(image, gapFillMaxArea, offsets);
   paint(frame, image);
   return filled;
 }
+
+// A repaired hole cannot change the sprite's bounds. Reuse the completed
+// frame at its final crop, including temporal colors and exact color removals.
+export function previewGapFill(frame, offsets, area) {
+  const image = pixels(frame);
+  for (const p of offsets) image.data.fill(0, 4 * p, 4 * p + 4);
+  const filledPixels = fillTinyGaps(image, area);
+  return { canvas: paint(newCanvas(frame.width, frame.height), image), filledPixels };
+}
+
 export async function convertPixels(frames, settings = {}, options = {}) {
   if (!frames.length) throw Error("Choose at least one frame to convert.");
   const s = { ...pixelDefaults, ...settings },
@@ -728,12 +766,12 @@ export async function convertPixels(frames, settings = {}, options = {}) {
   const shared =
     previewPalette ||
     presets[s.palette] ||
-    (s.shared ? paletteFrom(images, s) : null);
+    (s.shared ? options.previewFramePalettes?.[0] || paletteFrom(images, s) : null);
   const sharedMatcher = shared ? makePaletteMatcher(shared) : null;
   const palettes = [];
   for (let i = 0; i < images.length; i++) {
     await report("Coloring", i + 1);
-    const palette = shared || paletteFrom([images[i]], s);
+    const palette = shared || options.previewFramePalettes?.[i] || paletteFrom([images[i]], s);
     palettes.push(palette);
     remap(images[i], palette, s, sharedMatcher || undefined);
   }
@@ -744,22 +782,29 @@ export async function convertPixels(frames, settings = {}, options = {}) {
       .filter((hex) => typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex))
       .map((hex) => Number.parseInt(hex.slice(1), 16)),
   );
-  const filledPixels = [];
+  const filledPixels = [], gapOffsets = [];
   for (let i = 0; i < canvases.length; i++) {
     if (s.gapFillMaxArea > 0) await report("Filling gaps in", i + 1);
     const frame = canvases[i];
+    const offsets = options.trackGapPixels ? [] : undefined;
     filledPixels.push(paintResult(
-      frame, images[i], removed, s.hardAlpha || s.palette === "SNES", s.gapFillMaxArea,
+      frame, images[i], removed, s.hardAlpha || s.palette === "SNES", s.gapFillMaxArea, offsets,
     ));
     if (s.fit === "tight") {
       const bounds = alphaBounds(frame);
       geometry[i].output = bounds || emptyRect();
       canvases[i] = crop(frame, bounds);
     }
+    if (offsets) {
+      const { x, y, w } = geometry[i].output;
+      gapOffsets.push(Uint32Array.from(offsets, (p) =>
+        (Math.floor(p / frame.width) - y) * w + (p % frame.width) - x));
+    }
   }
   return {
     frames: canvases,
     filledPixels,
+    gapOffsets,
     geometry,
     palette: palettes[0],
     palettes,

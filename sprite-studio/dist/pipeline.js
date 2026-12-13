@@ -1,5 +1,6 @@
 // Pixel data always travels through the pipeline as a sequence of RGBA canvases.
 import { createStore } from "./shared/idb.js";
+import { backdropNames, paintBackdrop } from "./shared/backdrops.js";
 import { clamp, canvasBlob, downloadBlob } from "./shared/dom.js";
 export { canvasBlob, downloadBlob };
 const MAX_FRAME_PIXELS = 32 * 1024 * 1024;
@@ -927,6 +928,107 @@ async function uniformFrame(f, w, h, factor) {
   );
   return surface;
 }
+
+function exactGIFColors(data, limit = 256, keepIndices = true) {
+  const colors = new Map(), palette = [];
+  const index = keepIndices ? new Uint8Array(data.length / 4) : null;
+  for (let p = 0; p < data.length / 4; p++) {
+    const i = 4 * p;
+    const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+    let id = colors.get(key);
+    if (id === undefined) {
+      if (palette.length === limit) return null;
+      id = palette.length;
+      palette.push([data[i], data[i + 1], data[i + 2]]);
+      colors.set(key, id);
+    }
+    if (index) index[p] = id;
+  }
+  return { palette, index };
+}
+
+function scaleGIFIndices(index, w, h, factor) {
+  if (factor === 1) return index;
+  const stride = w * factor, scaled = new Uint8Array(stride * h * factor);
+  for (let y = 0; y < h; y++) {
+    const row = y * factor * stride;
+    for (let x = 0; x < w; x++) {
+      const left = row + x * factor;
+      scaled.fill(index[y * w + x], left, left + factor);
+    }
+    for (let j = 1; j < factor; j++) scaled.copyWithin(row + j * stride, row, row + stride);
+  }
+  return scaled;
+}
+
+async function gifWithBackdrop(frames, w, h, factor, options, codecs) {
+  const backdrop = newCanvas(w, h), work = ctx(newCanvas(w, h));
+  paintBackdrop(ctx(backdrop), options.gifBackdrop, { customColor: options.gifBackdropColor, dark: options.gifBackdropDark });
+  const composite = (f) => {
+    work.drawImage(backdrop, 0, 0);
+    work.drawImage(f, Math.floor((w - f.width) / 2), Math.floor((h - f.height) / 2));
+    return work.getImageData(0, 0, w, h).data;
+  };
+  // GIF has a per-frame color budget. Keep every color exactly when all frames
+  // fit. If any overflows, use one palette across the clip to avoid shimmer.
+  let overflow = false;
+  const perFrame = Math.min(w * h, Math.max(1, Math.floor(262144 / frames.length)));
+  const sample = new Uint8Array(perFrame * frames.length * 4);
+  for (let i = 0; i < frames.length; i++) {
+    options.signal?.throwIfAborted();
+    const data = composite(frames[i]);
+    if (!overflow) overflow = !exactGIFColors(data, 256, false);
+    for (let j = 0; j < perFrame; j++) {
+      const src = 4 * Math.floor((j + 0.5) * (w * h / perFrame));
+      sample.set(data.subarray(src, src + 4), 4 * (i * perFrame + j));
+    }
+    if (i % 4 === 0) await pause();
+  }
+  let sharedPalette, colorIndices, bins;
+  if (overflow) {
+    // Reserve the exact matte swatch(es) for solids and checkerboards.
+    const fixed = exactGIFColors(ctx(backdrop).getImageData(0, 0, w, h).data, 2, false)?.palette || [];
+    sharedPalette = fixed.concat(codecs.quantize(sample, 256 - fixed.length, { format: "rgb565" }));
+    colorIndices = new Map(sharedPalette.map(([r, g, b], i) => [(r << 16) | (g << 8) | b, i]));
+    bins = new Int16Array(65536).fill(-1);
+  }
+  return (f) => {
+    const data = composite(f);
+    let indexed;
+    if (sharedPalette) {
+      const index = new Uint8Array(data.length / 4);
+      for (let p = 0; p < index.length; p++) {
+        const i = p * 4, r = data[i], g = data[i + 1], b = data[i + 2];
+        const exact = colorIndices.get((r << 16) | (g << 8) | b);
+        if (exact !== undefined) {
+          index[p] = exact;
+          continue;
+        }
+        // The fixed bin midpoint makes the match independent of frame order.
+        const bin = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+        if (bins[bin] === -1)
+          bins[bin] = codecs.nearestColorIndex(sharedPalette, [(r & 248) + 4, (g & 252) + 2, (b & 248) + 4]);
+        index[p] = bins[bin];
+      }
+      indexed = { palette: sharedPalette, index };
+    } else {
+      indexed = exactGIFColors(data);
+    }
+    return { palette: indexed.palette, index: scaleGIFIndices(indexed.index, w, h, factor) };
+  };
+}
+
+function transparentGIFColors(frame, codecs) {
+  const { data } = ctx(frame).getImageData(0, 0, frame.width, frame.height);
+  const palette = codecs.quantize(data, 256, { format: "rgba4444", oneBitAlpha: true });
+  let transparentIndex = palette.findIndex((c) => c[3] === 0);
+  // Restore-to-background must use the same transparent index on every frame.
+  if (transparentIndex > 0) {
+    [palette[0], palette[transparentIndex]] = [palette[transparentIndex], palette[0]];
+    transparentIndex = 0;
+  }
+  return { palette, index: codecs.applyPalette(data, palette, "rgba4444"), transparentIndex };
+}
 export async function exportFrames(frames, options = {}) {
   if (!frames.length) throw new Error("Select at least one frame.");
   const name = safeName(options.name),
@@ -961,15 +1063,18 @@ export async function exportFrames(frames, options = {}) {
     const width = Math.max(...frames.map((f) => f.width)),
       height = Math.max(...frames.map((f) => f.height)),
       factor = clamp(whole(options.exportScale, 1), 1, 16);
-    let gif, codecs;
+    let gif, codecs, opaqueGIF;
     const archive = {};
     if (format === "gif") {
+      checkDimensions(width * factor, height * factor);
       codecs = await import("./vendor/gifenc.js");
       gif = codecs.GIFEncoder();
+      if (backdropNames.includes(options.gifBackdrop))
+        opaqueGIF = await gifWithBackdrop(frames, width, height, factor, options, codecs);
     }
     for (let i = 0; i < frames.length; i++) {
       options.signal?.throwIfAborted();
-      const frame = await uniformFrame(frames[i], width, height, factor);
+      const frame = opaqueGIF ? frames[i] : await uniformFrame(frames[i], width, height, factor);
       if (format === "frame") {
         blob = await canvasBlob(frame);
         filename = name + "-frame.png";
@@ -979,34 +1084,16 @@ export async function exportFrames(frames, options = {}) {
         archive[name + "-" + String(i + 1).padStart(3, "0") + ".png"] =
           new Uint8Array(await (await canvasBlob(frame)).arrayBuffer());
       } else {
-        const { data } = ctx(frame).getImageData(
-          0,
-          0,
-          frame.width,
-          frame.height,
-        );
-        const palette = codecs.quantize(data, 256, {
-          format: "rgba4444",
-          oneBitAlpha: true,
-        });
-        let transparentIndex = palette.findIndex((c) => c[3] === 0);
-        // Keep transparent entries at index zero so GIF restore-to-background is
-        // predictable even when frames have different palettes.
-        if (transparentIndex > 0) {
-          [palette[0], palette[transparentIndex]] = [
-            palette[transparentIndex],
-            palette[0],
-          ];
-          transparentIndex = 0;
-        }
-        const index = codecs.applyPalette(data, palette, "rgba4444");
+        const { palette, index, transparentIndex = -1 } = opaqueGIF
+          ? opaqueGIF(frame)
+          : transparentGIFColors(frame, codecs);
         // GIF stores centiseconds. Diff cumulative timestamps to avoid rounding
         // every interval in the same direction at fractional frame rates.
         const centiseconds = 100 / clamp(finite(options.fps, 12), 0.1, 100);
         const delay =
           10 *
           (Math.round((i + 1) * centiseconds) - Math.round(i * centiseconds));
-        gif.writeFrame(index, frame.width, frame.height, {
+        gif.writeFrame(index, width * factor, height * factor, {
           palette,
           transparent: transparentIndex >= 0,
           transparentIndex: Math.max(0, transparentIndex),

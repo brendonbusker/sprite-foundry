@@ -17,6 +17,7 @@ import {
   safeName,
 } from "./pipeline.js";
 import { escapeHtml as attr, attachBackdropClose } from "./shared/dom.js";
+import { backdropNames, paintBackdrop } from "./shared/backdrops.js";
 
 const closeIcon =
   '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m6 6 12 12m0-12L6 18"/></svg>';
@@ -133,17 +134,25 @@ function dialog(title, content, primary, options = {}) {
     },
   };
 }
-function drawPreview(host, frame) {
+function drawPreview(host, frame, options = {}) {
   host.replaceChildren();
   if (!frame) return;
-  const ratio = Math.min(1, 480 / Math.max(frame.width, frame.height));
+  const { width = frame.width, height = frame.height } = options;
+  const ratio = Math.min(1, 480 / Math.max(width, height));
   const preview = newCanvas(
-    Math.max(1, Math.round(frame.width * ratio)),
-    Math.max(1, Math.round(frame.height * ratio)),
+    Math.max(1, Math.round(width * ratio)),
+    Math.max(1, Math.round(height * ratio)),
   );
   const context = preview.getContext("2d");
   context.imageSmoothingEnabled = false;
-  context.drawImage(frame, 0, 0, preview.width, preview.height);
+  context.scale(preview.width / width, preview.height / height);
+  if (options.backdrop && options.backdrop !== "Transparent")
+    paintBackdrop(context, options.backdrop, options);
+  context.drawImage(
+    frame,
+    Math.floor((width - frame.width) / 2),
+    Math.floor((height - frame.height) / 2),
+  );
   host.append(preview);
 }
 function sourceName(file) {
@@ -776,7 +785,7 @@ export function openProcessingDialog(studio) {
   draw();
   return ui.d;
 }
-export function openExportDialog(studio) {
+export function openExportDialog(studio, { format = "png", customColor = "#36304c" } = {}) {
   const frames = studio.getFrames();
   if (!frames.length) {
     studio.notify?.("Enable at least one frame to export.");
@@ -810,9 +819,20 @@ export function openExportDialog(studio) {
               ]
             : []),
         ],
-        "png",
+        format,
       ),
     )}
+    <div data-gif-options hidden>${fields(
+      field(
+        "GIF backdrop", "gifBackdrop",
+        select("gifBackdrop", ["Transparent", ...backdropNames].map((name) => [name, name]), "Transparent"),
+      ),
+      field(
+        "Custom color", "gifBackdropColor",
+        '<input type="color" name="gifBackdropColor" value="' + attr(customColor) + '">',
+        "data-gif-custom hidden",
+      ),
+    )}</div>
     <div data-atlas>${fields(field("Columns", "columns", num("columns", Math.min(frames.length, metadata.columns || Math.ceil(Math.sqrt(frames.length))), 1, frames.length)), field("Rows", "rows", num("rows", "", 1, 1200, 1, "Automatic")), field("Cell padding (px)", "padding", num("padding", 0, 0, 512)))}</div>
     ${fields(
       field(
@@ -844,14 +864,23 @@ export function openExportDialog(studio) {
   const q = (s) => ui.d.querySelector(s);
   q("[name=name]").value = studio.getName();
   q("[data-export-name]").textContent = studio.getName();
-  drawPreview(q(".px-preview"), frames[0]);
-  const update = () => {
+  const dark = document.documentElement.dataset.theme === "dark";
+  const update = (event) => {
     const v = ui.read(),
       atlas = ["png", "bundle", "json"].includes(v.format),
       cols = Math.max(1, Number(v.columns)),
       rows = Math.max(Number(v.rows), Math.ceil(frames.length / cols)),
       p = Number(v.padding),
       s = Number(v.exportScale);
+    const gif = v.format === "gif";
+    q("[data-gif-options]").hidden = !gif;
+    q("[data-gif-custom]").hidden = v.gifBackdrop !== "Custom";
+    if (!event || ["format", "gifBackdrop", "gifBackdropColor"].includes(event.target.name)) {
+      const options = gif
+        ? { width: w, height: h, backdrop: v.gifBackdrop, customColor: v.gifBackdropColor, dark }
+        : undefined;
+      drawPreview(q(".px-preview"), frames[0], options);
+    }
     q("[data-atlas]").hidden = !atlas;
     q("[data-time]").hidden = !["gif", "json", "bundle", "pack"].includes(
       v.format,
@@ -910,6 +939,7 @@ export function openExportDialog(studio) {
     const target = v.format === "frame" ? [currentFrame] : frames;
     const result = await exportFrames(target, {
       ...v,
+      gifBackdropDark: dark,
       signal: ui.signal,
       onProgress: (i, n) => ui.status("Encoding " + i + " of " + n + "…"),
       download: false,

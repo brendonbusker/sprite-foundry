@@ -1,11 +1,14 @@
+import { backdropNames, backdropCSS } from "./shared/backdrops.js";
 import { icon } from "./icons.js";
 import { newCanvas, exportFrames, downloadBlob, safeName } from "./pipeline.js";
 import { openImportDialog, openExportDialog } from "./processing-ui.js";
 import {
   presets,
   pixelDefaults,
+  maxGapFillArea,
   paletteColorLimit,
   convertPixels,
+  previewGapFill,
 } from "./true-pixel-engine.js";
 import { cropFrame, openFrameCrop } from "./frame-crop.js";
 import { clamp, escapeHtml as escape } from "./shared/dom.js";
@@ -34,10 +37,10 @@ const num = (k, title, min, max) =>
       k +
       '">',
   );
-const range = (k, title, min, max) =>
+const range = (k, title, min, max, live = false) =>
   label(
     title + ' <output data-read="' + k + '"></output>',
-    '<input type="range" min="' +
+    '<input type="range" aria-label="' + title + '"' + (live ? " data-live-range" : "") + ' min="' +
       min +
       '" max="' +
       max +
@@ -71,20 +74,6 @@ const disclosure = (name, body, open = false) =>
   "</summary><div>" +
   body +
   "</div></details>";
-const backgrounds = [
-  "Checker",
-  "Dark",
-  "Black",
-  "Gray",
-  "White",
-  "Magenta",
-  "Green",
-  "Daytime",
-  "Night sky",
-  "Ocean",
-  "Dungeon",
-  "Custom",
-];
 const colorString = (rgb) =>
   "#" + rgb.map((n) => n.toString(16).padStart(2, "0")).join("");
 function getProfiles() {
@@ -188,19 +177,15 @@ function settingsPanel() {
           ["ordered", "Ordered (Bayer)"],
           ["floyd", "Floyd–Steinberg"],
         ]) +
-        range("intensity", "Dither intensity", 0, 100) +
+        range("intensity", "Dither intensity", 0, 100, true) +
         '</div></div><div class="tp-swatches" data-swatches aria-label="Result palette"></div>',
       true,
     ) +
     disclosure(
       "Detail & edges",
-      sel("gapFillMaxArea", "Fill tiny gaps", [
-        [0, "Off"],
-        [1, "Single pixels"],
-        [2, "Up to 2 pixels"],
-        [4, "Up to 4 pixels"],
-      ]) +
-        '<span class="tp-scale-dim">Fills enclosed transparent gaps with nearby sprite colors. Size is measured in output pixels before export scaling.</span>' +
+      '<div class="tp-gap-home"><div class="tp-gap-controls">' +
+        range("gapFillMaxArea", "Fill tiny gaps", 0, maxGapFillArea, true) +
+        '<span class="tp-scale-dim">Maximum area of each enclosed gap, in output pixels.</span></div></div>' +
         box("edge", "Enhance edge detail") +
         range("edgeStrength", "Sharpen strength", 1, 200) +
         box("outline", "Darken outlines") +
@@ -479,7 +464,7 @@ export function prepareTruePixelProject(raw) {
     "camera",
   );
   projectCheck(
-    backgrounds.includes(view.backdrop) &&
+    backdropNames.includes(view.backdrop) &&
       typeof view.grid === "boolean" &&
       /^#[0-9a-f]{6}$/i.test(view.customBackground),
     "backdrop",
@@ -611,6 +596,8 @@ export function mountTruePixel(
 ) {
   if (root._pixel) return root._pixel;
   root.classList.add("tp-root");
+  root.style.setProperty("--tp-checker-light", backdropCSS("Checker"));
+  root.style.setProperty("--tp-checker-dark", backdropCSS("Checker", { dark: true }));
   root.innerHTML =
     '<div class="page-head"><div><h1>True Pixel<span class="title-pixels" aria-hidden="true"><b></b><b></b><b></b></span></h1><p>Convert artwork and motion into palette-matched pixel sprites.</p></div><div class="head-actions">' +
     btn("import", "Import", "upload") +
@@ -651,7 +638,7 @@ export function mountTruePixel(
     btn("convert", "Convert frames", "spark", "tp-primary") +
     "</div></div>" +
     '<div class="tp-previewopts"><label class="tp-inline">Backdrop <select data-background>' +
-    opts(backgrounds) +
+    opts(backdropNames) +
     '</select></label><input data-custom-background type="color" value="#36304c" aria-label="Custom preview background" hidden><label class="tp-check"><input data-pixelgrid type="checkbox">Grid</label><button class="tp-btn" type="button" data-do="out" aria-label="Zoom out">' +
     icon("minus", 13) +
     '</button><button class="tp-btn" type="button" data-do="zoomreset" title="Reset zoom and center both previews">100%</button><button class="tp-btn" type="button" data-do="in" aria-label="Zoom in">' +
@@ -681,13 +668,15 @@ export function mountTruePixel(
   // On a phone, keep live controls within sight of the preview.
   const scrubbers = q(".tp-scrubbers");
   const ditherControls = q(".tp-dither-controls");
+  const gapControls = q(".tp-gap-controls");
   const narrow = window.matchMedia("(max-width: 740px)");
   const placeSliders = () => {
     if (narrow.matches)
-      q(".tp-live-controls").append(scrubbers, ditherControls);
+      q(".tp-live-controls").append(scrubbers, ditherControls, gapControls);
     else {
       q(".tp-resolution-home").append(scrubbers);
       q(".tp-dither-home").append(ditherControls);
+      q(".tp-gap-home").append(gapControls);
     }
   };
   placeSliders();
@@ -711,6 +700,7 @@ export function mountTruePixel(
     sourceRevision = 0,
     outputVersion = -1,
     outputPaletteCurrent = false,
+    outputGapBaseCurrent = false,
     debounce = 0,
     autoDue = false,
     scrubPointer = null,
@@ -827,13 +817,20 @@ export function mountTruePixel(
       applyResolutionInput(input.dataset.resolution, input.value);
       return true;
     }
-    if (input.dataset.setting !== "intensity") return false;
-    if (!input.disabled && settings.intensity !== input.valueAsNumber) {
-      settings.intensity = input.valueAsNumber;
-      q('[data-read="intensity"]').value = settings.intensity + "%";
-      dirty({ preview: true, preservePalette: true });
+    if (!input.hasAttribute("data-live-range")) return false;
+    const key = input.dataset.setting;
+    if (!input.disabled && settings[key] !== input.valueAsNumber) {
+      settings[key] = input.valueAsNumber;
+      showRangeValue(input);
+      dirty({ preview: true, preservePalette: true, gapOnly: key === "gapFillMaxArea" });
     }
     return true;
+  }
+  function setBackdrop(name) {
+    for (const stage of all(".tp-stage")) {
+      stage.dataset.theme = name;
+      stage.style.background = name === "Checker" ? "" : backdropCSS(name, { customColor: "var(--tp-stagecolor)" });
+    }
   }
   function scaledDimensions() {
     const readout = q("[data-scaled-size]");
@@ -862,7 +859,17 @@ export function mountTruePixel(
     "outlineThreshold",
     "outlineOpacity",
   ]);
-  const formatRead = (k, val) => val + (percentReadKeys.has(k) ? "%" : "");
+  function showRangeValue(input) {
+    const key = input.dataset.setting;
+    const value = input.valueAsNumber;
+    const readout = q('[data-read="' + key + '"]');
+    if (key === "gapFillMaxArea") {
+      readout.value = value ? value + " px" : "Off";
+      input.setAttribute("aria-valuetext", value ? "Up to " + value + (value === 1 ? " pixel" : " pixels") : "Off");
+    } else {
+      readout.value = value + (percentReadKeys.has(key) ? "%" : "");
+    }
+  }
   function fields() {
     renderRemovedColors();
     all("[data-setting]").forEach((f) => {
@@ -870,10 +877,7 @@ export function mountTruePixel(
       if (f.type === "checkbox") f.checked = settings[k];
       else f.value = settings[k];
     });
-    all("[data-read]").forEach((o) => {
-      const k = o.dataset.read;
-      o.value = formatRead(k, settings[k]);
-    });
+    all('input[type="range"][data-setting]').forEach(showRangeValue);
     const automatic = settings.palette === "Auto extract";
     const gba = settings.palette === "GBA";
     const snes = settings.palette === "SNES";
@@ -939,6 +943,8 @@ export function mountTruePixel(
         geometry: result.geometry[i],
         palette: result.palettes?.[i] ?? result.palette,
         filledPixels: settings.gapFillMaxArea ? result.filledPixels[i] : undefined,
+        gapArea: settings.gapFillMaxArea,
+        gapOffsets: result.gapOffsets?.[i],
       });
     });
   }
@@ -948,6 +954,7 @@ export function mountTruePixel(
     liveFrame = null;
     outputVersion = ver;
     outputPaletteCurrent = true;
+    outputGapBaseCurrent = true;
     const perFrame =
       chosen.length > 1 &&
       !settings.shared &&
@@ -1026,6 +1033,35 @@ export function mountTruePixel(
       }, delay);
     }
   }
+  async function previewCompletedGaps(selected, area, signal) {
+    const frame = output.get(selected), details = resultDetails.get(frame);
+    if (!details.gapOffsets && details.gapArea && details.filledPixels !== 0) {
+      // Portable projects store final pixels. Rebuild just this frame's repair
+      // indices once using the saved palettes and its actual temporal neighbors.
+      const ids = included(), i = ids.indexOf(selected), last = ids.length - 1;
+      const useNeighbors = settings.temporal && settings.stability > 0 && ids.length >= 3 &&
+        (settings.loop || (i > 0 && i < last));
+      const previewIds = useNeighbors
+        ? [ids[i === 0 ? last : i - 1], selected, ids[i === last ? 0 : i + 1]]
+        : [selected];
+      const rebuilt = await convertPixels(previewIds.map((id) => frames[id]), {
+        ...settings, gapFillMaxArea: details.gapArea,
+      }, {
+        signal,
+        preparedSourceCache,
+        trackGapPixels: true,
+        previewFramePalettes: previewIds.map((id) => resultDetails.get(output.get(id)).palette),
+      });
+      signal.throwIfAborted();
+      details.gapOffsets = rebuilt.gapOffsets[useNeighbors ? 1 : 0];
+    }
+    const { canvas, filledPixels } = previewGapFill(frame, details.gapOffsets ?? [], area);
+    resultDetails.set(canvas, {
+      geometry: details.geometry, palette: details.palette,
+      filledPixels: area ? filledPixels : undefined,
+    });
+    return canvas;
+  }
   function queueLive() {
     if (
       !active ||
@@ -1046,16 +1082,21 @@ export function mountTruePixel(
       liveJob = controller;
       preparedSourceCache.frame = frames[selected];
       try {
-        const result = await convertPixels([frames[selected]], settings, {
-          signal: controller.signal,
-          preparedSourceCache,
-          ditherPreviewPalette: outputPaletteCurrent
-            ? resultDetails.get(output.get(selected))?.palette
-            : undefined,
-        });
+        let canvas;
+        if (outputGapBaseCurrent && output.has(selected)) {
+          canvas = await previewCompletedGaps(selected, settings.gapFillMaxArea, controller.signal);
+        } else {
+          const result = await convertPixels([frames[selected]], settings, {
+            signal: controller.signal,
+            preparedSourceCache,
+            ditherPreviewPalette: outputPaletteCurrent
+              ? resultDetails.get(output.get(selected))?.palette
+              : undefined,
+          });
+          canvas = result.frames[0];
+          rememberFrames(result);
+        }
         if (controller.signal.aborted || !active || selected !== index) return;
-        const canvas = result.frames[0];
-        rememberFrames(result);
         liveFrame = { index: selected, revision, canvas };
         paintResult();
       } catch (e) {
@@ -1071,7 +1112,8 @@ export function mountTruePixel(
       }
     });
   }
-  function dirty({ preview = false, preservePalette = false } = {}) {
+  function dirty({ preview = false, preservePalette = false, gapOnly = false } = {}) {
+    if (!gapOnly) outputGapBaseCurrent = false;
     if (!preservePalette) {
       if (outputPaletteCurrent) cancelLiveWork();
       outputPaletteCurrent = false;
@@ -1131,6 +1173,7 @@ export function mountTruePixel(
           {
             signal: controller.signal,
             preparedSourceCache,
+            trackGapPixels: true,
             onProgress: (stage, i, n) =>
               status(stage + " " + i + " of " + n + " frames…"),
           },
@@ -1637,6 +1680,7 @@ export function mountTruePixel(
       btn("scaled", "Current PNG · " + scale + "×", "expand") +
       btn("sheet", "Sprite sheet PNG", "grid") +
       btn("zip", "Individual PNGs (ZIP)", "library") +
+      btn("gif", "Animated GIF…", "film") +
       btn("extra", "More export options", "settings") +
       "</div>";
     for (const button of host.querySelectorAll(
@@ -1647,9 +1691,12 @@ export function mountTruePixel(
       const a = e.target.closest("[data-do]")?.dataset.do;
       if (!a) return;
       try {
-        if (a === "extra") {
+        if (a === "extra" || a === "gif") {
           d.close();
-          ownDialog(openExportDialog(saveAdapter()));
+          ownDialog(openExportDialog(saveAdapter(), {
+            format: a === "gif" ? "gif" : "png",
+            customColor: q("[data-custom-background]").value,
+          }));
           return;
         }
         const only = ["raw", "scaled"].includes(a);
@@ -2009,7 +2056,7 @@ export function mountTruePixel(
       }
       fields();
       if (key === "fps" || key === "scale") return;
-      if (key === "dither" || key === "gapFillMaxArea") {
+      if (key === "dither") {
         dirty({ preview: true, preservePalette: true });
         return;
       }
@@ -2035,7 +2082,7 @@ export function mountTruePixel(
       return;
     }
     if (f.hasAttribute("data-background")) {
-      all(".tp-stage").forEach((a) => (a.dataset.theme = f.value));
+      setBackdrop(f.value);
       q("[data-custom-background]").hidden = f.value !== "Custom";
     }
     if (f.hasAttribute("data-pixelgrid")) {
@@ -2049,7 +2096,7 @@ export function mountTruePixel(
     if (
       e.isPrimary &&
       e.button === 0 &&
-      e.target.matches('[data-resolution], [data-setting="intensity"]:enabled')
+      e.target.matches("[data-resolution], [data-live-range]:enabled")
     ) {
       scrubPointer = e.pointerId;
       clearTimeout(debounce);
@@ -2074,11 +2121,7 @@ export function mountTruePixel(
       applyResolutionInput(f.dataset.setting, f.value);
       return;
     }
-    if (f.matches("[data-setting][type=range]"))
-      q('[data-read="' + f.dataset.setting + '"]').value = formatRead(
-        f.dataset.setting,
-        f.value,
-      );
+    if (f.matches("[data-setting][type=range]")) showRangeValue(f);
     if (f.hasAttribute("data-thumb-size"))
       root.style.setProperty("--tp-thumb", f.value + "px");
     if (f.hasAttribute("data-custom-background"))
@@ -2347,7 +2390,7 @@ export function mountTruePixel(
     panY = v.panY;
     gridOn = v.grid;
     q("[data-background]").value = v.backdrop;
-    for (const stage of all(".tp-stage")) stage.dataset.theme = v.backdrop;
+    setBackdrop(v.backdrop);
     q("[data-custom-background]").value = v.customBackground;
     q("[data-custom-background]").hidden = v.backdrop !== "Custom";
     root.style.setProperty("--tp-stagecolor", v.customBackground);

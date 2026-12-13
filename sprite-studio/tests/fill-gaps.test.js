@@ -36,7 +36,17 @@ async function exportSheet(page, tool) {
 
 test("True Pixel fills only requested enclosed gaps across exported frames and restores the edit from a project", () =>
   withStudio(async (page) => {
-    const frames = await page.evaluate(() => [0, 1].map((frame) => {
+    // The two compact shapes have center pixels with no immediate opaque donor.
+    const largerHoles = [
+      { size: 5, x: 13, y: 14, width: 5 },
+      { size: 6, x: 13, y: 18, width: 3 },
+      { size: 7, x: 13, y: 28, width: 7 },
+      { size: 8, x: 32, y: 13, width: 4 },
+      { size: 9, x: 34, y: 32, width: 3 },
+      { size: 10, x: 14, y: 40, width: 3 },
+      { size: 11, x: 13, y: 46, width: 11 },
+    ];
+    const frames = await page.evaluate((holes) => [0, 1].map((frame) => {
       const c = document.createElement("canvas");
       c.width = c.height = 64;
       const g = c.getContext("2d");
@@ -45,10 +55,18 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
       g.fillRect(8, 8, 46, 42);
       g.fillStyle = "#ef7d57";
       g.fillRect(30, 12, 18, 29);
+      // Around the 3×3 hole, the left rim is peach and the other sides are navy.
+      g.fillStyle = "#29366f";
+      g.fillRect(34, 31, 3, 1);
+      g.fillRect(37, 32, 1, 3);
+      g.fillRect(34, 35, 3, 1);
       g.clearRect(16, 24, 1, 1);
       if (frame === 1) g.clearRect(40, 26, 1, 1);
       g.clearRect(36, 18, 2, 1);
-      g.clearRect(34, 32, 3, 3);
+      for (const { size, x, y, width } of holes) {
+        for (let i = 0; i < size; i++)
+          g.clearRect(x + i % width, y + Math.floor(i / width), 1, 1);
+      }
       // A hole touching a soft edge must stay soft when alpha is preserved.
       g.clearRect(26, 38, 2, 1);
       g.fillStyle = "rgba(41,54,111,0.5)";
@@ -61,7 +79,7 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
       g.fillRect(22, 35, 1, 1);
       g.fillRect(8, 39, 3, 1);
       return c.toDataURL().split(",")[1];
-    }));
+    }), largerHoles);
     await page.locator("#pixel-link").click();
     const tool = page.locator("#true-pixel-page");
     await tool.locator("[data-do=import]").click();
@@ -76,9 +94,13 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
     await tool.locator("[data-setting=palette]").selectOption("Sweetie-16");
     await tool.locator("summary").filter({ hasText: "Background removal" }).click();
     await tool.locator("[data-setting=hardAlpha]").uncheck();
-    const gaps = tool.locator("[data-setting=gapFillMaxArea]");
-    await gaps.evaluate((field) => field.closest("details").open = true);
+    await tool.locator("summary").filter({ hasText: "Detail & edges" }).click();
+    const gaps = tool.locator("input[type=range][data-setting=gapFillMaxArea]");
+    const limit = tool.locator("output[data-read=gapFillMaxArea]");
+    assert.equal(await gaps.getAttribute("min"), "0");
+    assert.equal(await gaps.getAttribute("max"), "10");
     assert.equal(await gaps.inputValue(), "0");
+    assert.equal(await limit.textContent(), "Off");
     const source = tool.locator('[data-cell="source"] canvas');
     const original = await source.evaluate((c) => c.toDataURL());
 
@@ -99,7 +121,24 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
       assert.deepEqual(rgba(before, f, 27, 38), clear);
     }
     const expected = Buffer.from(before);
-    await gaps.selectOption("1");
+    // Hold the pointer down until the preview has painted the new pixels.
+    await gaps.scrollIntoViewIfNeeded();
+    const track = await gaps.boundingBox();
+    const midY = track.y + track.height / 2;
+    await page.mouse.move(track.x + 4, midY);
+    await page.mouse.down();
+    try {
+      await page.mouse.move(track.x + track.width * 0.12, midY);
+      assert.equal(await gaps.inputValue(), "1");
+      assert.equal(await limit.textContent(), "1 px");
+      await readout.filter({ hasText: /· 1 pixel filled$/ }).waitFor();
+      const repairedPixel = await tool.locator('[data-cell="output"] canvas').evaluate((c) =>
+        Array.from(c.getContext("2d").getImageData(16, 24, 1, 1).data),
+      );
+      assert.deepEqual(repairedPixel, navy);
+    } finally {
+      await page.mouse.up();
+    }
     for (const f of [0, 1]) expected.set(navy, offset(f, 16, 24));
     expected.set(peach, offset(1, 40, 26));
     assert.deepEqual(await exportSheet(page, tool), expected);
@@ -107,7 +146,8 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
     await tool.locator("[data-do=next]").click();
     assert.match(await readout.textContent(), /· 2 pixels filled$/);
     await tool.locator("[data-do=prev]").click();
-    await gaps.selectOption("4");
+    for (let i = 2; i <= 4; i++) await gaps.press("ArrowRight");
+    assert.equal(await gaps.inputValue(), "4");
     for (const f of [0, 1]) {
       expected.set(peach, offset(f, 36, 18));
       expected.set(peach, offset(f, 37, 18));
@@ -124,11 +164,24 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
     assert.deepEqual(await exportSheet(page, tool), expected);
     assert.equal(await source.evaluate((c) => c.toDataURL()), original);
 
-    await page.locator("#project-file").click();
     const projectDialog = page.locator("dialog[data-project-dialog]");
-    const project = await downloadBytes(page, projectDialog.locator("[data-project-save]"));
-    await projectDialog.waitFor({ state: "hidden" });
-    await gaps.selectOption("0");
+    const saveProject = async () => {
+      await page.locator("#project-file").click();
+      const project = await downloadBytes(page, projectDialog.locator("[data-project-save]"));
+      await projectDialog.waitFor({ state: "hidden" });
+      return project;
+    };
+    const reopenProject = async (project) => {
+      await page.locator("#project-file").click();
+      await projectDialog.locator("input[type=file]").setInputFiles({
+        name: "Gap cleanup.spritefoundry",
+        mimeType: "application/octet-stream",
+        buffer: project,
+      });
+      await projectDialog.waitFor({ state: "hidden" });
+    };
+    const project = await saveProject();
+    await gaps.press("Home");
     const removalOnly = Buffer.from(before);
     for (const f of [0, 1]) {
       removalOnly.set(clear, offset(f, 22, 35));
@@ -137,14 +190,32 @@ test("True Pixel fills only requested enclosed gaps across exported frames and r
     assert.deepEqual(await exportSheet(page, tool), removalOnly);
     await tool.locator('[data-restore-color="#38b764"]').click();
     assert.deepEqual(await exportSheet(page, tool), before);
-    await page.locator("#project-file").click();
-    await projectDialog.locator("input[type=file]").setInputFiles({
-      name: "Gap cleanup.spritefoundry",
-      mimeType: "application/octet-stream",
-      buffer: project,
-    });
-    await projectDialog.waitFor({ state: "hidden" });
+    await reopenProject(project);
     assert.equal(await gaps.inputValue(), "4");
     assert.match(await readout.textContent(), /· 4 pixels filled$/);
+    assert.deepEqual(await exportSheet(page, tool), expected);
+
+    // Check the exact inclusion boundary for every stronger value on both frames.
+    for (const { size, x, y, width } of largerHoles.filter((h) => h.size <= 10)) {
+      await gaps.press("ArrowRight");
+      assert.equal(await limit.textContent(), size + " px");
+      for (const frame of [0, 1]) {
+        const neighbor = rgba(before, frame, x - 1, y);
+        assert.equal(neighbor[3], 255);
+        for (let i = 0; i < size; i++) {
+          const column = i % width;
+          // For the 3×3 center, three of the four nearest original rim pixels are navy.
+          const color = size === 9 && column > 0 ? navy : neighbor;
+          expected.set(color, offset(frame, x + column, y + Math.floor(i / width)));
+        }
+      }
+      assert.deepEqual(await exportSheet(page, tool), expected, "Maximum hole area " + size);
+    }
+    const strongProject = await saveProject();
+    await gaps.press("Home");
+    assert.deepEqual(await exportSheet(page, tool), removalOnly);
+    await reopenProject(strongProject);
+    assert.equal(await gaps.inputValue(), "10");
+    assert.equal(await limit.textContent(), "10 px");
     assert.deepEqual(await exportSheet(page, tool), expected);
   }));
