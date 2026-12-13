@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id),
   pad = (n) => String(n).padStart(2, "0");
 decorate();
 let state = {
+  sourceId: 0,
   sourceClip: null,
   frames: [],
   sources: [],
@@ -29,8 +30,16 @@ let undoStack = [],
   timer = 0,
   zoom = 2,
   grid = true,
+  pan = { x: 0, y: 0 },
+  sheetPan = { x: 0, y: 0 },
+  sceneX = 0,
+  dragStart = null,
   analyzer = null,
   truePixel = null,
+  pendingAnalyzer = null,
+  pendingPixel = null,
+  projectName = "",
+  nextSourceId = 0,
   navigation = 0,
   noticeTimer,
   savedTimer,
@@ -136,7 +145,12 @@ function travel(forward) {
   if (!from.length) return;
   stop();
   to.push(snapshot());
+  const previousSource = state.sourceId;
   state = from.pop();
+  if (state.sourceId !== previousSource) {
+    resetPan();
+    zoom = defaultZoom();
+  }
   changed();
 }
 function info() {
@@ -179,6 +193,7 @@ function importFrames(frames, name = "Untitled sprite") {
     throw Error("This source contains no frames.");
   stop();
   history();
+  state.sourceId = ++nextSourceId;
   state.sourceClip = null;
   state.frames = [...frames];
   state.sources = [...frames];
@@ -192,6 +207,7 @@ function importFrames(frames, name = "Untitled sprite") {
   state.outH = frames[0].height;
   state.size = "native";
   state.columns = Math.ceil(Math.sqrt(frames.length));
+  resetPan();
   zoom = defaultZoom();
   if (currentTool !== "auto") location.hash = "auto-sprite";
   changed();
@@ -207,6 +223,42 @@ function defaultZoom() {
     );
   return available / Math.max(f.width, f.height);
 }
+function boundedZoom(value) {
+  const fit = defaultZoom();
+  return clamp(value, Math.min(0.02, fit), Math.max(32, fit));
+}
+// The offsets are CSS pixels in the preview. Canvas pixels stay in frame space.
+export function captureCamera() {
+  return {
+    view,
+    zoom,
+    grid,
+    pan: { ...pan },
+    sheetPan: { ...sheetPan },
+    sceneX,
+  };
+}
+function resetPan(data = {}) {
+  endPan();
+  const offset = (v) =>
+    Number.isFinite(v) && Number.isSafeInteger(Math.round(v)) ? v : 0;
+  pan = { x: offset(data.pan?.x), y: offset(data.pan?.y) };
+  sheetPan = { x: offset(data.sheetPan?.x), y: offset(data.sheetPan?.y) };
+  sceneX = offset(data.sceneX);
+}
+export function restoreCamera(data) {
+  const camera = data || {};
+  view = ["sprite", "sheet", "scene"].includes(camera.view)
+    ? camera.view
+    : "sprite";
+  zoom =
+    Number.isFinite(camera.zoom) && camera.zoom > 0
+      ? boundedZoom(camera.zoom)
+      : defaultZoom();
+  grid = typeof camera.grid === "boolean" ? camera.grid : true;
+  resetPan(camera);
+  draw();
+}
 async function processing(name, ...args) {
   const ticket = navigation;
   const ui = await import("./processing-ui.js");
@@ -216,6 +268,82 @@ async function openGeneration(prompt = "", options = {}) {
   const ticket = navigation;
   const { openGeneration: open } = await import("./generation.js");
   if (ticket === navigation) return open(prompt, options, studio);
+}
+
+function captureWorkspace(name) {
+  // Undo can cross an import in the current tab. A portable file contains
+  // only the history of the animation the user is choosing to share.
+  function record({ sourceId, selectionToken, ...data }) {
+    return {
+      ...data,
+      frames: [...data.frames],
+      sources: [...data.sources],
+      disabled: [...data.disabled],
+    };
+  }
+  const related = (stack) =>
+    stack
+      .slice(stack.findLastIndex((s) => s.sourceId !== state.sourceId) + 1)
+      .map(record);
+  return {
+    name,
+    tool: currentTool,
+    auto: {
+      current: record(state),
+      undo: related(undoStack),
+      redo: related(redoStack),
+      camera: captureCamera(),
+    },
+    analyzer: analyzer
+      ? analyzer.captureProject()
+      : (pendingAnalyzer?.raw ?? null),
+    pixel: truePixel ? truePixel.captureProject() : (pendingPixel?.raw ?? null),
+  };
+}
+async function installWorkspace(project) {
+  stop();
+  analyzer?.onHide();
+  truePixel?.onHide();
+  clearTimeout(savedTimer);
+  revision++;
+  selectionToken = undefined;
+  const sourceId = ++nextSourceId;
+  const withId = (record) => ({ ...record, sourceId });
+  state = withId(project.auto.current);
+  undoStack = project.auto.undo.map(withId);
+  redoStack = project.auto.redo.map(withId);
+  sheetCache = null;
+  renderAll();
+  restoreCamera(project.auto.camera);
+  pendingAnalyzer = analyzer ? null : project.analyzer;
+  pendingPixel = truePixel ? null : project.pixel;
+  if (analyzer) analyzer.restoreProject(project.analyzer?.prepared ?? null);
+  if (truePixel) truePixel.restoreProject(project.pixel?.prepared ?? null);
+  await switchTool(project.tool);
+  projectName = project.name;
+  scheduleSave();
+}
+async function projectFile() {
+  const ticket = navigation;
+  const { openProjectDialog } = await import("./project-workspace.js");
+  if (!ready || ticket !== navigation) return;
+  stop();
+  const activeName =
+    currentTool === "analyzer"
+      ? analyzer?.getName?.()
+      : currentTool === "pixel"
+        ? truePixel?.getName?.()
+        : state.name;
+  openProjectDialog({
+    dialog,
+    defaultName: projectName || labelName(activeName || state.name),
+    capture: captureWorkspace,
+    install: installWorkspace,
+    named: (name) => {
+      projectName = name;
+    },
+    notify,
+  });
 }
 const studio = {
   getSourceClip: () => state.sourceClip,
@@ -395,8 +523,7 @@ function draw() {
   const frame = state.frames[state.frameIndex];
   if (!frame) return;
   const art = $("preview-art"),
-    stage = $("stage"),
-    surface = $("art-surface");
+    stage = $("stage");
   const sheet = view === "sheet" ? makeSheet() : null,
     target = sheet?.image || frame;
   if (art.width !== target.width || art.height !== target.height) {
@@ -418,8 +545,7 @@ function draw() {
   const scale = factor;
   art.style.width = Math.max(1, Math.round(target.width * scale)) + "px";
   art.style.height = Math.max(1, Math.round(target.height * scale)) + "px";
-  surface.style.transform =
-    view === "scene" ? "translateX(" + sceneX + "px)" : "";
+  paintPan();
   $("zoom-level").textContent = Math.round(scale * 100) + "%";
   $("zoom-level").setAttribute(
     "aria-label",
@@ -436,6 +562,8 @@ function draw() {
   }[view];
   stage.classList.toggle("scene", view === "scene");
   stage.classList.toggle("grid-on", grid);
+  $("grid").setAttribute("aria-pressed", String(grid));
+  $("pan-hint").textContent = view === "scene" ? "Drag to move" : "Drag to pan";
   [$("view-sprite"), $("view-sheet"), $("view-scene")].forEach((b, i) =>
     b.setAttribute(
       "aria-pressed",
@@ -975,7 +1103,13 @@ async function switchTool(tool, transfer = false) {
     if (!existing) {
       const { mountAnalyzer } = await import("./analyzer.js");
       if (ticket !== navigation) return;
-      analyzer = mountAnalyzer($("analyzer-page"), studio);
+      analyzer = mountAnalyzer(
+        $("analyzer-page"),
+        studio,
+        pendingAnalyzer ? { project: pendingAnalyzer.prepared } : undefined,
+      );
+      if (pendingAnalyzer && transfer === true) analyzer.importStudio();
+      pendingAnalyzer = null;
     }
     if (Array.isArray(transfer)) await analyzer.importClips(transfer);
     else if (existing && transfer) await analyzer.importStudio();
@@ -985,37 +1119,103 @@ async function switchTool(tool, transfer = false) {
     if (!truePixel) {
       const { mountTruePixel } = await import("./true-pixel.js");
       if (ticket !== navigation) return;
-      truePixel = mountTruePixel($("true-pixel-page"), studio, clip);
+      truePixel = mountTruePixel(
+        $("true-pixel-page"),
+        studio,
+        clip,
+        pendingPixel?.prepared,
+      );
+      if (pendingPixel && transfer) {
+        if (clip) truePixel.importClip(clip);
+        else truePixel.importStudio();
+      }
+      pendingPixel = null;
     } else if (clip) truePixel.importClip(clip);
     else if (transfer) truePixel.importStudio();
     else truePixel.refresh();
   } else requestAnimationFrame(draw);
 }
-let sceneX = 0,
-  dragStart = null;
-$("stage").addEventListener("pointerdown", (e) => {
-  if (view !== "scene" || e.target.closest("button")) return;
-  dragStart = { x: e.clientX, start: sceneX };
-  $("stage").setPointerCapture(e.pointerId);
-});
-$("stage").addEventListener("pointermove", (e) => {
-  if (dragStart) {
-    sceneX = clamp(
-      dragStart.start + e.clientX - dragStart.x,
-      -$("stage").clientWidth * 0.4,
-      $("stage").clientWidth * 0.4,
-    );
-    draw();
+const stage = $("stage");
+function currentPan() {
+  if (view === "scene") return { x: sceneX, y: 0 };
+  return view === "sheet" ? sheetPan : pan;
+}
+function paintPan() {
+  const position = currentPan();
+  $("art-surface").style.transform =
+    `translate(${position.x}px, ${position.y}px)`;
+}
+function movePan(x, y) {
+  if (view === "scene") {
+    const limit = stage.clientWidth * 0.4;
+    sceneX = clamp(x, -limit, limit);
+  } else {
+    const position = currentPan();
+    position.x = x;
+    position.y = y;
   }
+  paintPan();
+}
+function endPan() {
+  if (!dragStart) return;
+  const id = dragStart.id;
+  dragStart = null;
+  stage.classList.remove("panning");
+  if (stage.hasPointerCapture(id)) stage.releasePointerCapture(id);
+}
+stage.addEventListener("pointerdown", (e) => {
+  if (
+    dragStart ||
+    !e.isPrimary ||
+    e.button !== 0 ||
+    e.target.closest(".stage-buttons")
+  )
+    return;
+  e.preventDefault();
+  stage.focus({ preventScroll: true });
+  dragStart = {
+    id: e.pointerId,
+    x: e.clientX,
+    y: e.clientY,
+    origin: { ...currentPan() },
+  };
+  stage.setPointerCapture(e.pointerId);
+  stage.classList.add("panning");
 });
-$("stage").addEventListener("pointerup", () => (dragStart = null));
-$("stage").addEventListener("pointercancel", () => (dragStart = null));
+stage.addEventListener("pointermove", (e) => {
+  if (dragStart?.id !== e.pointerId) return;
+  const { origin, x, y } = dragStart;
+  movePan(origin.x + e.clientX - x, origin.y + e.clientY - y);
+});
+for (const event of ["pointerup", "pointercancel", "lostpointercapture"])
+  stage.addEventListener(event, (e) => {
+    if (dragStart?.id === e.pointerId) endPan();
+  });
+window.addEventListener("blur", endPan);
+stage.addEventListener("keydown", (e) => {
+  if (e.target !== stage || e.ctrlKey || e.metaKey || e.altKey) return;
+  const step = e.shiftKey ? 32 : 8;
+  const delta = {
+    ArrowLeft: [-step, 0],
+    ArrowRight: [step, 0],
+    ArrowUp: [0, -step],
+    ArrowDown: [0, step],
+  }[e.key];
+  if (!delta && e.key !== "Home") return;
+  e.preventDefault();
+  e.stopPropagation();
+  const { x, y } = currentPan();
+  if (delta) movePan(x + delta[0], y + delta[1]);
+  else movePan(0, 0);
+});
+bind("recenter", () => movePan(0, 0));
 bind("import", () => processing("openImportDialog"));
 bind("replace-source", () => processing("openImportDialog"));
 bind("import-animation", () => processing("openImportDialog"));
 bind("export", () => processing("openExportDialog"));
 bind("process", () => processing("openProcessingDialog"));
 bind("library", () => processing("openLibraryDialog"));
+bind("project-file", projectFile);
 bind("prompts", () => openGeneration());
 bind("help", help);
 bind("shortcut-help", help);
@@ -1085,12 +1285,12 @@ bind("setup-more", () =>
 );
 for (const mode of ["sprite", "sheet", "scene"])
   bind("view-" + mode, () => {
+    endPan();
     view = mode;
     draw();
   });
 bind("grid", () => {
   grid = !grid;
-  $("grid").setAttribute("aria-pressed", grid);
   draw();
 });
 bind("zoom-level", () => {
@@ -1102,7 +1302,7 @@ for (const [id, dir] of [
   ["zoom-out", -1],
 ])
   bind(id, () => {
-    zoom = clamp(zoom * (dir > 0 ? 1.25 : 0.8), 0.02, 32);
+    zoom = boundedZoom(zoom * (dir > 0 ? 1.25 : 0.8));
     draw();
   });
 bind("expand", async () => {
@@ -1260,6 +1460,8 @@ async function init() {
     state.frames = makeAnimation([f], "idle", 8, 128, 128, true);
   }
   ready = true;
+  state.sourceId = ++nextSourceId;
+  $("project-file").disabled = false;
   zoom = defaultZoom();
   renderAll();
   if (record) $("storage-status").textContent = "Saved on this device";

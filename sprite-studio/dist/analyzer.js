@@ -352,6 +352,238 @@ function applyConfig(s, c) {
     active: valid(c.active) ? c.active : 0,
   });
 }
+function projectCheck(ok, detail) {
+  if (!ok) throw Error("Invalid Sprite Analyzer project. " + detail);
+}
+function projectNumber(v, low = -Infinity, high = Infinity, integer = false) {
+  projectCheck(
+    Number.isFinite(v) &&
+      v >= low &&
+      v <= high &&
+      (!integer || Number.isSafeInteger(v)),
+    "A numeric setting is outside its supported range.",
+  );
+  return v;
+}
+function projectOption(v, choices) {
+  projectCheck(
+    choices.includes(v),
+    "An editor setting has an unsupported value.",
+  );
+  return v;
+}
+function projectRecord(v) {
+  projectCheck(
+    Object.prototype.toString.call(v) === "[object Object]",
+    "Expected a settings object.",
+  );
+  return v;
+}
+function projectText(v) {
+  projectCheck(typeof v === "string", "Expected a text field.");
+  return v;
+}
+function projectImage(v) {
+  const Canvas = v?.ownerDocument?.defaultView?.HTMLCanvasElement;
+  projectCheck(Canvas && v instanceof Canvas, "A sheet image is missing.");
+  ensureArea(v.width, v.height);
+  return v;
+}
+function projectIndices(v, count) {
+  projectCheck(Array.isArray(v), "Expected a list of frame or sheet indices.");
+  return v.map((i) => projectNumber(i, 0, count - 1, true));
+}
+function projectPoint(p = {}) {
+  projectRecord(p);
+  return { x: projectNumber(p.x ?? 0), y: projectNumber(p.y ?? 0) };
+}
+function prepareProjectSheet(entry) {
+  const image = projectImage(entry?.image);
+  const c = projectRecord(entry.config);
+  const g = projectRecord(c.grid);
+  const grid = layout(image, g.cols, g.rows, g);
+  for (const k of Object.keys(grid))
+    projectCheck(
+      grid[k] === (g[k] ?? 0),
+      "The sheet grid does not fit its image.",
+    );
+  const count = grid.cols * grid.rows;
+  const s = makeSheet(image, projectText(c.name), grid);
+  s.original = projectText(c.original ?? s.name);
+  s.active = projectNumber(c.active ?? 0, 0, count - 1, true);
+  s.selected = [...new Set(projectIndices(c.selected, count))];
+  s.fps = projectNumber(c.fps ?? s.fps, 0.1, 120);
+  s.mode = projectOption(c.mode ?? s.mode, [
+    "loop",
+    "once",
+    "pingpong",
+    "reverse",
+  ]);
+  s.ow = projectNumber(c.ow ?? 0, 0, 8192, true);
+  s.oh = projectNumber(c.oh ?? 0, 0, 8192, true);
+  s.linked = projectOption(c.linked ?? true, [true, false]);
+  s.autoAxis = projectOption(c.autoAxis ?? null, [null, "both", "x", "y"]);
+  s.guide = projectOption(c.guide ?? false, [true, false]);
+  s.quality = projectOption(c.quality ?? s.quality, ["hd", "fast"]);
+  s.previewZoom = projectNumber(c.previewZoom ?? 1, 0.12, 15);
+  s.previewSize = projectOption(c.previewSize ?? 190, [140, 190, 270]);
+
+  projectCheck(Array.isArray(c.sections), "Expected animation sections.");
+  const ids = new Set();
+  s.sections = c.sections.map((sec) => {
+    projectRecord(sec);
+    const id = projectText(sec.id);
+    projectCheck(
+      /^[\w-]+$/.test(id) && !ids.has(id),
+      "Animation section IDs must be distinct identifiers.",
+    );
+    ids.add(id);
+    const frames = projectIndices(sec.frames, count);
+    projectCheck(frames.length > 0, "An animation section has no frames.");
+    return {
+      id,
+      name: projectText(sec.name),
+      description: projectText(sec.description ?? ""),
+      role: projectOption(sec.role ?? "custom", [
+        "custom",
+        "start",
+        "middle",
+        "end",
+      ]),
+      fps: projectNumber(sec.fps ?? s.fps, 0.1, 120),
+      loop: projectOption(sec.loop ?? true, [true, false]),
+      pingpong: projectOption(sec.pingpong ?? false, [true, false]),
+      reverse: projectOption(sec.reverse ?? false, [true, false]),
+      frames,
+    };
+  });
+  for (const key of ["offsets", "boxes"]) {
+    for (const [index, v] of Object.entries(projectRecord(c[key] ?? {}))) {
+      projectCheck(
+        String(+index) === index,
+        "A frame setting has an invalid index.",
+      );
+      const i = projectNumber(+index, 0, count - 1, true);
+      projectRecord(v);
+      if (key === "offsets") {
+        s.offsets[i] = projectPoint(v);
+      } else {
+        const r = frameRect(s, i);
+        const x = projectNumber(v.x, 0, r.w - 1, true);
+        const y = projectNumber(v.y, 0, r.h - 1, true);
+        s.boxes[i] = {
+          x,
+          y,
+          w: projectNumber(v.w, 1, r.w - x, true),
+          h: projectNumber(v.h, 1, r.h - y, true),
+          type: projectText(v.type ?? "attack"),
+          damage: projectNumber(v.damage ?? 1),
+          kx: projectNumber(v.kx ?? 0),
+          ky: projectNumber(v.ky ?? 0),
+        };
+      }
+    }
+  }
+  if (entry.source != null) {
+    const link = projectRecord(entry.source);
+    projectCheck(
+      Array.isArray(link.frames) && link.frames.length > 0,
+      "A linked source has no frames.",
+    );
+    s.studioName = projectText(link.name);
+    s.studioFrames = link.frames.map(projectImage);
+  }
+  return s;
+}
+
+// Validate images and calculate silhouette bounds before replacing any live state.
+export function prepareAnalyzerProject(raw) {
+  if (raw == null) return null;
+  projectRecord(raw);
+  projectCheck(
+    raw.version === 1 && Array.isArray(raw.sheets),
+    "Unsupported workspace format.",
+  );
+  const sheets = raw.sheets.map(prepareProjectSheet);
+  const activeSheet = sheets.length
+    ? projectNumber(raw.activeSheet ?? 0, 0, sheets.length - 1, true)
+    : -1;
+  const active = sheets[activeSheet];
+  const activeSection = raw.activeSection ?? null;
+  projectCheck(
+    activeSection === null ||
+      active?.sections.some((sec) => sec.id === activeSection),
+    "The active animation section is missing.",
+  );
+  const v = projectRecord(raw.view ?? {});
+  projectCheck(Array.isArray(v.open ?? []), "Expected a list of open panels.");
+  const zoom =
+    typeof v.zoom === "number"
+      ? projectNumber(v.zoom, 0.025, 64)
+      : projectOption(v.zoom ?? "fit", ["fit", "width"]);
+  const view = {
+    tab: projectOption(v.tab ?? "animation", [
+      "animation",
+      "combat",
+      "playground",
+    ]),
+    filesTab: projectOption(v.filesTab ?? "files", ["files", "sets"]),
+    playPos: projectNumber(v.playPos ?? 0, 0, Infinity, true),
+    lastRange: active
+      ? clamp(
+          projectNumber(v.lastRange ?? active.active, 0, Infinity, true),
+          0,
+          active.grid.cols * active.grid.rows - 1,
+        )
+      : 0,
+    zoom,
+    combatZoom: projectNumber(v.combatZoom ?? 1, 0.2, 12),
+    previewPan: projectPoint(v.previewPan),
+    combatPan: projectPoint(v.combatPan),
+    scroll: projectPoint(v.scroll),
+    stagePos: projectNumber(v.stagePos ?? 0.5, 0.06, 0.94),
+    stageTop: projectNumber(v.stageTop ?? 0.7, 0.25, 0.89),
+    face: projectOption(v.face ?? 1, [-1, 1]),
+    block: projectOption(v.block ?? 0, [0, 1, 2, 3, 4, 8]),
+    colors: projectNumber(v.colors ?? 16, 2, 256, true),
+    exportKind: projectOption(v.exportKind ?? "atlas", [
+      "atlas",
+      "frames",
+      "everything",
+      "png",
+      "json",
+    ]),
+    exportScope: projectOption(v.exportScope ?? "current", ["current", "all"]),
+    leftWidth: projectNumber(v.leftWidth ?? 200, 150, 330),
+    rightWidth: projectNumber(v.rightWidth ?? 278, 224, 420),
+    open: (v.open ?? []).map(projectText),
+    axis: projectOption(v.axis ?? active?.autoAxis ?? "both", [
+      "both",
+      "x",
+      "y",
+    ]),
+  };
+  let undo = null;
+  if (raw.undo != null) {
+    const id = projectNumber(raw.undo.sheet, 0, sheets.length - 1, true);
+    const image = projectImage(raw.undo.image);
+    projectCheck(
+      image.width === sheets[id].image.width &&
+        image.height === sheets[id].image.height,
+      "The Pixel Snap undo image has the wrong size.",
+    );
+    undo = { id: sheets[id].id, image };
+  }
+  return {
+    sheets,
+    activeSheet,
+    activeSection,
+    multi: projectIndices(raw.multi ?? [], sheets.length),
+    view,
+    undo,
+  };
+}
+
 let db;
 function database() {
   if (!db)
@@ -648,7 +880,7 @@ export async function loadSpriteSet(manifestURL) {
 }
 `;
 }
-export function mountAnalyzer(root, studio) {
+export function mountAnalyzer(root, studio, { project = null } = {}) {
   root.classList.add("analyzer");
   const sheets = [],
     multi = new Set(),
@@ -665,9 +897,13 @@ export function mountAnalyzer(root, studio) {
     sets = [],
     savedName = "",
     copyName = "",
-    setNameLoading = 0;
+    setNameLoading = 0,
+    projectRevision = 0,
+    pendingScroll = null,
+    scrollPosition = { x: 0, y: 0 };
   let zoom = "fit",
     combatZoom = 1,
+    alignmentAxis = "both",
     pan = null,
     painting = null,
     rectDrag = null,
@@ -695,9 +931,13 @@ export function mountAnalyzer(root, studio) {
     leftWidth = clamp(p.left || leftWidth, 150, 330);
     rightWidth = clamp(p.right || rightWidth, 224, 420);
   } catch {}
+  const defaultPanels = { leftWidth, rightWidth };
   function useSheet(s) {
     current = s;
+    alignmentAxis = s?.autoAxis || "both";
     lastRange = s?.active ?? 0;
+    pendingScroll = null;
+    scrollPosition = { x: 0, y: 0 };
     lastCellClick = { i: -1, at: 0 };
     sectionId = null;
     play = false;
@@ -758,15 +998,19 @@ export function mountAnalyzer(root, studio) {
     ]);
   }
   async function upload(list) {
+    const revision = projectRevision;
     let latest,
       count = 0;
     for (const f of list) {
       try {
-        const s = makeSheet(await readImage(f), f.name.replace(/\.[^.]+$/, ""));
+        const image = await readImage(f);
+        if (revision !== projectRevision) return;
+        const s = makeSheet(image, f.name.replace(/\.[^.]+$/, ""));
         sheets.push(s);
         latest = s;
         count++;
       } catch (e) {
+        if (revision !== projectRevision) return;
         note(f.name + " · " + e.message);
       }
     }
@@ -972,7 +1216,7 @@ export function mountAnalyzer(root, studio) {
     <details class="an-fold"><summary>Alignment & preview</summary>${select(
       "Alignment axis",
       "axis",
-      s.autoAxis || "both",
+      s.autoAxis || alignmentAxis,
       [
         ["both", "Both axes"],
         ["x", "Horizontal"],
@@ -1030,10 +1274,13 @@ export function mountAnalyzer(root, studio) {
     ${button("export", "Export assets", "download", "an-primary an-wide")}<div class="an-links">${button("prompt", "Copy integration prompt")}${button("code", "Copy playback code")}${button("toStudio", "Edit in Auto Sprite")}</div></section>
     </div></aside>`;
   }
-  function render() {
-    const open = [...root.querySelectorAll("details[open]")].map(
-      (d) => d.querySelector("summary")?.textContent,
+  function openFolds() {
+    return [...root.querySelectorAll("details[open] summary")].map(
+      (el) => el.textContent,
     );
+  }
+  function render(open = openFolds()) {
+    pendingScroll ??= { ...scrollPosition };
     root.style.setProperty("--an-left", leftWidth + "px");
     root.style.setProperty("--an-right", rightWidth + "px");
     root.innerHTML =
@@ -1110,6 +1357,11 @@ export function mountAnalyzer(root, studio) {
     c.style.width = w + "px";
     c.style.height = h + "px";
     c.dataset.scale = scale;
+    if (pendingScroll && st.clientWidth) {
+      st.scrollLeft = pendingScroll.x;
+      st.scrollTop = pendingScroll.y;
+      pendingScroll = null;
+    }
     const x = ctx(c);
     x.setTransform(1, 0, 0, 1, 0, 0);
     x.clearRect(0, 0, cw, ch);
@@ -1538,6 +1790,11 @@ export function mountAnalyzer(root, studio) {
     const next = c.getBoundingClientRect();
     st.scrollLeft += next.left + rx * next.width - px;
     st.scrollTop += next.top + ry * next.height - py;
+    rememberSheetScroll(st);
+  }
+  function rememberSheetScroll(stage) {
+    if (stage?.clientWidth)
+      scrollPosition = { x: stage.scrollLeft, y: stage.scrollTop };
   }
   async function exportAssets() {
     const group =
@@ -1612,10 +1869,12 @@ export function mountAnalyzer(root, studio) {
     );
   }
   async function copyText(str) {
+    const revision = projectRevision;
     try {
       await navigator.clipboard.writeText(str);
-      note("Copied to clipboard.");
+      if (revision === projectRevision) note("Copied to clipboard.");
     } catch {
+      if (revision !== projectRevision) return;
       modal(
         "Copy text",
         `<label class="an-field"><span>Integration data</span><textarea readonly rows="8">${safe(str)}</textarea></label>`,
@@ -1753,6 +2012,7 @@ export function mountAnalyzer(root, studio) {
   async function saveSet(name) {
     if (saveBusy || !sheets.length) return;
     saveBusy = true;
+    const revision = projectRevision;
     try {
       const activeSheet = sheets.indexOf(current),
         activeSection = sectionId;
@@ -1765,12 +2025,14 @@ export function mountAnalyzer(root, studio) {
       await storeAction("readwrite", (s) =>
         s.put({ name, collection, activeSheet, activeSection }),
       );
+      if (revision !== projectRevision) return;
       savedName = name;
       await refreshSets();
+      if (revision !== projectRevision) return;
       render();
       note("Sprite set saved in this browser.");
     } finally {
-      saveBusy = false;
+      if (revision === projectRevision) saveBusy = false;
     }
   }
   async function loadSet(name) {
@@ -1801,10 +2063,12 @@ export function mountAnalyzer(root, studio) {
   }
   async function copySetup() {
     if (!current || !sets.length) return;
-    const target = current;
+    const target = current,
+      revision = projectRevision;
     let record = await storeAction("readonly", (s) =>
       s.get(copyName && sets.includes(copyName) ? copyName : sets[0]),
     );
+    if (revision !== projectRevision) return;
     const options = (r) => r.collection.map((a, i) => [i, a.config.name]);
     const d = modal(
       "Copy saved setup",
@@ -1860,14 +2124,15 @@ export function mountAnalyzer(root, studio) {
       submit.disabled = true;
       try {
         const next = await storeAction("readonly", (s) => s.get(name));
-        if ($v("fromset")?.value === name && next) {
+        if (d.isConnected && $v("fromset")?.value === name && next) {
           record = next;
           sel.innerHTML = options(record)
             .map(([i, v]) => `<option value="${i}">${safe(v)}</option>`)
             .join("");
         }
       } finally {
-        if ($v("fromset")?.value === name) submit.disabled = false;
+        if (d.isConnected && $v("fromset")?.value === name)
+          submit.disabled = false;
       }
     };
   }
@@ -1917,6 +2182,7 @@ export function mountAnalyzer(root, studio) {
       const remove = $(".an-file.active [data-remove]");
       if (remove) remove.setAttribute("aria-label", "Remove " + s.name);
     } else if (key === "linked") s.linked = el.checked;
+    else if (key === "axis") alignmentAxis = value;
     else if (key === "block") block = +value;
     else if (key === "colors") {
       colors = clamp(Math.round(num(value, 16)), 2, 256);
@@ -2343,8 +2609,9 @@ export function mountAnalyzer(root, studio) {
           await studio.openTruePixel(clip);
           break;
         }
+        const revision = projectRevision;
         await studio.importFrames(clip.frames, clip.name);
-        if (studio.restoreProjectState)
+        if (revision === projectRevision && studio.restoreProjectState)
           await studio.restoreProjectState({
             ...studio.getProjectState?.(),
             fps: clip.fps,
@@ -2650,6 +2917,7 @@ export function mountAnalyzer(root, studio) {
       if (pan.element.matches(".an-sheet-canvas")) {
         pan.element.parentElement.scrollLeft = pan.left - dx;
         pan.element.parentElement.scrollTop = pan.top - dy;
+        rememberSheetScroll(pan.element.parentElement);
       } else {
         // Canvas painting already applies the device-pixel ratio.
         // Keep camera offsets and pointer deltas in viewport CSS pixels.
@@ -2847,6 +3115,118 @@ export function mountAnalyzer(root, studio) {
     root.classList.remove("an-drag");
     upload([...e.dataTransfer.files]);
   });
+  root.addEventListener(
+    "scroll",
+    (e) => {
+      if (e.target.matches?.(".an-sheet-stage")) rememberSheetScroll(e.target);
+    },
+    true,
+  );
+  function captureProject() {
+    const stage = $(".an-sheet-stage");
+    rememberSheetScroll(stage);
+    const undoSheet = undoSnap
+      ? sheets.findIndex((s) => s.id === undoSnap.id)
+      : -1;
+    return {
+      version: 1,
+      sheets: sheets.map((s) => ({
+        image: s.image,
+        config: config(s),
+        ...(s.studioFrames
+          ? { source: { name: s.studioName, frames: [...s.studioFrames] } }
+          : {}),
+      })),
+      activeSheet: sheets.indexOf(current),
+      activeSection: sectionId,
+      multi: sheets.flatMap((s, i) => (multi.has(s.id) ? [i] : [])),
+      undo: undoSheet >= 0 ? { sheet: undoSheet, image: undoSnap.image } : null,
+      view: {
+        tab,
+        filesTab,
+        playPos: current ? Math.max(0, sequencePosition(sequence())) : 0,
+        lastRange,
+        zoom,
+        combatZoom,
+        previewPan: { ...previewPan },
+        combatPan: { ...combatPan },
+        scroll: pendingScroll ? { ...pendingScroll } : { ...scrollPosition },
+        stagePos,
+        stageTop,
+        face,
+        block,
+        colors,
+        exportKind,
+        exportScope,
+        leftWidth,
+        rightWidth,
+        open: openFolds(),
+        axis: $v("axis")?.value ?? alignmentAxis,
+      },
+    };
+  }
+  function restoreProject(prepared) {
+    const state =
+      prepared ??
+      prepareAnalyzerProject({ version: 1, sheets: [], view: defaultPanels });
+    const next = state.sheets.map((s) => ({
+      ...s,
+      ...config(s),
+      ...(s.studioFrames ? { studioFrames: [...s.studioFrames] } : {}),
+    }));
+    projectRevision++;
+    setNameLoading++;
+    suspendPreview();
+    const pointer = editPointer ?? pan?.pointerId;
+    pan = painting = rectDrag = resizeDrag = editPointer = null;
+    if (pointer != null && root.hasPointerCapture(pointer))
+      root.releasePointerCapture(pointer);
+    root.classList.remove("an-preview-panning", "an-drag");
+    root.querySelector("dialog[open]")?.close();
+    saveBusy = false;
+    savedName = copyName = "";
+    lastFileClick = { id: null, at: 0 };
+    sheets.length = 0;
+    for (const s of next) sheets.push(s);
+    multi.clear();
+    for (const i of state.multi) multi.add(sheets[i].id);
+    useSheet(sheets[state.activeSheet] ?? null);
+    sectionId = state.activeSection;
+    undoSnap = state.undo && { ...state.undo };
+
+    const v = state.view;
+    ({
+      tab,
+      filesTab,
+      lastRange,
+      zoom,
+      combatZoom,
+      stagePos,
+      stageTop,
+      face,
+      block,
+      colors,
+      exportKind,
+      exportScope,
+      leftWidth,
+      rightWidth,
+    } = v);
+    previewPan = { ...v.previewPan };
+    combatPan = { ...v.combatPan };
+    pendingScroll = { ...v.scroll };
+    scrollPosition = { ...v.scroll };
+    alignmentAxis = v.axis;
+    playPos = clamp(v.playPos, 0, Math.max(0, sequence().length - 1));
+    jumpAt = 0;
+    if (prepared == null) {
+      try {
+        fromStudio();
+      } catch (err) {
+        note(err.message);
+      }
+    }
+    render(v.open);
+  }
   const resizeObserver = new ResizeObserver(() => {
     if (current) {
       drawSheet();
@@ -2871,16 +3251,19 @@ export function mountAnalyzer(root, studio) {
   });
   document.addEventListener("freeze", suspendPreview);
   window.addEventListener("pagehide", suspendPreview);
-  try {
-    fromStudio();
-  } catch (err) {
-    note(err.message);
-  }
-  render();
+  restoreProject(project);
+  const initialRevision = projectRevision;
   refreshSets().then(() => {
-    if (filesTab === "sets" || sets.length) render();
+    if (
+      initialRevision === projectRevision &&
+      (filesTab === "sets" || sets.length)
+    )
+      render();
   });
   return {
+    captureProject,
+    restoreProject,
+    getName: () => current?.name ?? "",
     importStudio() {
       if (fromStudio()) {
         filesTab = "files";

@@ -604,6 +604,25 @@ a svg {
   overflow: hidden;
   display: grid;
   place-items: center;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.stage.panning {
+  cursor: grabbing;
+}
+.stage:focus-visible {
+  outline: 3px solid #ab92ff;
+  outline-offset: -3px;
+}
+.stage .pan-hint {
+  margin: 0 auto 0 8px;
+  color: #c3bacc;
+  font-size: 11px;
+}
+.stage #recenter {
+  padding-inline: 6px;
+  font-size: 11px;
 }
 .stage.grid-on:before {
   content: "";
@@ -668,6 +687,16 @@ a svg {
   line-height: 0;
   max-width: 100%;
   max-height: 100%;
+}
+.stage:not(.scene) .artboard {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.stage:not(.scene) .art-surface {
+  flex: none;
+  max-width: none;
+  max-height: none;
 }
 .art-surface canvas {
   image-rendering: pixelated;
@@ -906,6 +935,7 @@ a svg {
 }
 .stage.scene {
   background: linear-gradient(#514064 0 61%, #927286 61% 63%, #5c485f 63% 100%);
+  touch-action: pan-y;
 }
 .stage.scene:after {
   content: "";
@@ -1081,6 +1111,21 @@ a svg {
 }
 .sf-body dd {
   margin: 0;
+}
+.project-open {
+  border-top: 1px solid var(--border);
+  margin-top: 18px;
+  padding-top: 16px;
+}
+.sf-body .project-open p,
+.sf-body .project-progress {
+  margin: 8px 0 0;
+  font-size: 0.8rem;
+}
+@media (max-width: 540px), (min-width: 761px) and (max-width: 980px) {
+  .nav-end .library span {
+    display: none;
+  }
 }
 .sf-body kbd {
   font: 12px var(--mono);
@@ -1264,6 +1309,17 @@ a svg {
   }
 }
 @media (max-width: 460px) {
+  .stage-bottom {
+    left: 10px;
+    right: 10px;
+    gap: 5px;
+  }
+  .stage-bottom .size-readout > i {
+    display: none;
+  }
+  .stage-buttons {
+    gap: 4px;
+  }
   .page-head {
     flex-wrap: wrap;
   }

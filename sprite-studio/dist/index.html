@@ -37,7 +37,21 @@
           >
         </nav>
         <div class="nav-end">
-          <button class="plain library" id="library">
+          <button
+            class="plain"
+            id="project-file"
+            title="Save or open a project file"
+            aria-haspopup="dialog"
+            disabled
+          >
+            <i data-icon="save"></i>Project
+          </button>
+          <button
+            class="plain library"
+            id="library"
+            aria-label="Asset library"
+            title="Asset library"
+          >
             <i data-icon="library"></i><span>Asset library</span></button
           ><span class="end-rule"></span
           ><button
@@ -207,10 +221,17 @@
                 </button>
               </div>
             </div>
-            <div class="stage grid-on" id="stage" aria-label="Sprite canvas">
+            <div
+              class="stage grid-on"
+              id="stage"
+              role="group"
+              tabindex="0"
+              aria-label="Preview canvas. Drag or use the arrow keys to move the view. Press Home to recenter."
+            >
               <div class="stage-meta">
                 <span class="canvas-tag"
                   ><b></b><span id="canvas-mode">SPRITE VIEW</span></span
+                ><span class="pan-hint" id="pan-hint">Drag to pan</span
                 ><span class="frame-tag" id="frame-tag">FRAME 01 / 08</span>
               </div>
               <div id="artboard" class="artboard">
@@ -232,6 +253,9 @@
                   ><span id="stage-size">128 × 128 px</span></span
                 >
                 <div class="stage-buttons">
+                  <button class="stage-btn" id="recenter" title="Recenter view (Home)">
+                    Recenter
+                  </button>
                   <button
                     class="stage-btn"
                     id="grid"

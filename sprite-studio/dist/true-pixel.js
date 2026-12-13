@@ -247,7 +247,347 @@ function settingsPanel() {
     )
   );
 }
-export function mountTruePixel(root, studio, initialClip = null) {
+// Read the same bounds and choices that the settings panel offers. The
+// detached controls never change the currently open workspace.
+function projectSettings(raw) {
+  projectCheck(
+    raw && typeof raw === "object" && !Array.isArray(raw),
+    "settings",
+  );
+  const template = document.createElement("template");
+  template.innerHTML = settingsPanel();
+  const settings = { ...pixelDefaults };
+  for (const [key, fallback] of Object.entries(pixelDefaults)) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
+    const field = template.content.querySelector(
+      '[data-setting="' + key + '"]',
+    );
+    let valid;
+    if (typeof fallback === "boolean") valid = typeof value === "boolean";
+    else if (field?.tagName === "SELECT")
+      valid =
+        typeof value === typeof fallback &&
+        [...field.options].some((o) => o.value === String(value));
+    else if (key === "fps")
+      valid = Number.isFinite(value) && value >= 0.1 && value <= 120;
+    else if (typeof fallback === "number")
+      valid =
+        Number.isInteger(value) &&
+        value >= Number(field.min) &&
+        value <= Number(field.max);
+    else valid = typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+    projectCheck(valid, "setting " + key);
+    settings[key] = value;
+  }
+  return settings;
+}
+
+function projectCheck(condition, field) {
+  if (!condition) throw Error("Invalid True Pixel project " + field + ".");
+}
+
+function clipAspect(list) {
+  if (!list.length) return 1;
+  const width = Math.max(...list.map((f) => f.width));
+  const height = Math.max(...list.map((f) => f.height));
+  return width / height;
+}
+
+function prepareCompletedConversion(saved, sources, excluded, settings) {
+  if (saved == null) return null;
+  const includedCount = sources.length - excluded.length;
+  projectCheck(
+    includedCount > 0 &&
+      Array.isArray(saved.frames) &&
+      saved.frames.length === sources.length &&
+      Array.isArray(saved.palettes) &&
+      saved.palettes.length > 0 &&
+      saved.palettes.length <= includedCount,
+    "completed conversion",
+  );
+  const limit =
+    settings.palette === "GBA"
+      ? settings.gbaEntries - 1
+      : settings.palette === "Auto extract"
+        ? settings.colors
+        : presets[settings.palette].length;
+  const palettes = saved.palettes.map((colors) => {
+    projectCheck(
+      Array.isArray(colors) &&
+        colors.length <= limit &&
+        colors.every(
+          (rgb) =>
+            Array.isArray(rgb) &&
+            rgb.length === 3 &&
+            rgb.every((v) => Number.isInteger(v) && v >= 0 && v <= 255),
+        ),
+      "completed palette",
+    );
+    return colors.map((rgb) => [...rgb]);
+  });
+  const readRect = (rect, bounds) => {
+    projectCheck(
+      rect &&
+        [rect.x, rect.y, rect.w, rect.h].every(Number.isInteger) &&
+        rect.x >= 0 &&
+        rect.y >= 0 &&
+        rect.w > 0 &&
+        rect.h > 0 &&
+        rect.w <= bounds.width - rect.x &&
+        rect.h <= bounds.height - rect.y,
+      "completed frame geometry",
+    );
+    return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+  };
+  const excludedIndices = new Set(excluded);
+  const result = { frames: [], geometry: [], palettes: [] };
+  for (const [i, entry] of saved.frames.entries()) {
+    if (excludedIndices.has(i)) {
+      projectCheck(entry === null, "excluded conversion frame");
+      continue;
+    }
+    projectCheck(
+      entry &&
+        entry.image instanceof HTMLCanvasElement &&
+        entry.geometry &&
+        Number.isInteger(entry.palette) &&
+        entry.palette >= 0 &&
+        entry.palette < palettes.length,
+      "completed frame",
+    );
+    const source = readRect(entry.geometry.source, sources[i]);
+    const placement = readRect(entry.geometry.placement, settings);
+    const output = readRect(entry.geometry.output, settings);
+    const scale = entry.geometry.scale;
+    projectCheck(
+      Number.isFinite(scale) &&
+        scale > 0 &&
+        output.w === entry.image.width &&
+        output.h === entry.image.height &&
+        (settings.fit === "tight" ||
+          (output.w === settings.width && output.h === settings.height)),
+      "completed frame size",
+    );
+    result.frames.push(entry.image);
+    result.geometry.push({ source, placement, output, scale });
+    result.palettes.push(palettes[entry.palette]);
+  }
+  return result;
+}
+
+export function prepareTruePixelProject(raw) {
+  projectCheck(
+    raw && Array.isArray(raw.originals) && raw.originals.length <= 1200,
+    "sources",
+  );
+  const originals = [...raw.originals];
+  projectCheck(
+    originals.every(
+      (f) => f instanceof HTMLCanvasElement && f.width && f.height,
+    ),
+    "source frame",
+  );
+  projectCheck(
+    typeof raw.name === "string" && Array.isArray(raw.crops),
+    "clip",
+  );
+  const settings = projectSettings(raw.settings);
+  const validIndex = (n) =>
+    Number.isInteger(n) && n >= 0 && n < originals.length;
+  const indices = (values, label) => {
+    projectCheck(Array.isArray(values) && values.every(validIndex), label);
+    return [...new Set(values)];
+  };
+  const index = raw.index,
+    marker = raw.marker;
+  projectCheck(
+    validIndex(index) || (!originals.length && index === 0),
+    "current frame",
+  );
+  projectCheck(marker === null || validIndex(marker), "selection anchor");
+  const marked = indices(raw.marked, "marked frames");
+  const excluded = indices(raw.excluded, "excluded frames");
+  projectCheck(
+    !originals.length || excluded.length < originals.length,
+    "included frames",
+  );
+  let sourceClip = null;
+  if (raw.sourceClip != null) {
+    const { file, options = {} } = raw.sourceClip;
+    projectCheck(
+      file instanceof File &&
+        options &&
+        typeof options === "object" &&
+        !Array.isArray(options),
+      "source video",
+    );
+    projectCheck(
+      Object.values(options).every(
+        (v) =>
+          v === null ||
+          typeof v === "string" ||
+          typeof v === "boolean" ||
+          Number.isFinite(v),
+      ),
+      "video settings",
+    );
+    sourceClip = { file, options: { ...options } };
+  }
+  projectCheck(
+    raw.view === undefined ||
+      (raw.view && typeof raw.view === "object" && !Array.isArray(raw.view)),
+    "preview settings",
+  );
+  const view = {
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    backdrop: "Checker",
+    customBackground: "#36304c",
+    grid: false,
+    thumbnailSize: 67,
+    ...raw.view,
+  };
+  projectCheck(
+    Number.isFinite(view.zoom) &&
+      view.zoom >= 0.25 &&
+      view.zoom <= 12 &&
+      Number.isFinite(view.panX) &&
+      Number.isFinite(view.panY),
+    "camera",
+  );
+  projectCheck(
+    backgrounds.includes(view.backdrop) &&
+      typeof view.grid === "boolean" &&
+      /^#[0-9a-f]{6}$/i.test(view.customBackground),
+    "backdrop",
+  );
+  projectCheck(
+    Number.isInteger(view.thumbnailSize) &&
+      view.thumbnailSize >= 47 &&
+      view.thumbnailSize <= 118,
+    "thumbnail size",
+  );
+
+  // Compose crop origins and visible intersections first. Loading or rejecting
+  // a long crop history should not allocate a full set of bitmaps per edit.
+  const boxes = originals.map(({ width, height }) => ({
+    x: 0,
+    y: 0,
+    width,
+    height,
+    left: 0,
+    top: 0,
+    right: width,
+    bottom: height,
+  }));
+  let sourceAspect = clipAspect(boxes);
+  const crops = raw.crops.map((step) => {
+    projectCheck(
+      step &&
+        Array.isArray(step.rects) &&
+        step.rects.length === boxes.length &&
+        typeof step.keepSize === "boolean",
+      "crop history",
+    );
+    const previousAspect = sourceAspect;
+    const rects = step.rects.map((rect, i) => {
+      if (rect === null) return null;
+      projectCheck(rect && typeof rect === "object", "crop rectangle");
+      const { x, y, width, height } = rect,
+        b = boxes[i];
+      projectCheck(
+        [x, y, width, height].every(Number.isInteger) &&
+          x >= 0 &&
+          y >= 0 &&
+          width > 0 &&
+          height > 0 &&
+          width <= b.width - x &&
+          height <= b.height - y,
+        "crop bounds",
+      );
+      const left = b.x + x,
+        top = b.y + y;
+      b.left = Math.max(b.left, left);
+      b.top = Math.max(b.top, top);
+      b.right = Math.min(b.right, left + width);
+      b.bottom = Math.min(b.bottom, top + height);
+      if (!step.keepSize) Object.assign(b, { x: left, y: top, width, height });
+      return { x, y, width, height };
+    });
+    projectCheck(rects.some(Boolean), "empty crop");
+    if (!step.keepSize && rects.every(Boolean))
+      sourceAspect = clipAspect(boxes);
+    return { rects, keepSize: step.keepSize, previousAspect };
+  });
+  let croppedPixels = 0;
+  for (const [i, b] of boxes.entries()) {
+    const source = originals[i];
+    b.unchanged =
+      b.left === 0 &&
+      b.top === 0 &&
+      b.right === source.width &&
+      b.bottom === source.height;
+    if (!b.unchanged) croppedPixels += b.width * b.height;
+  }
+  // Use the same decoded sequence budget as media import. Reused originals
+  // consume no additional pixel buffers when reconstructing the edits.
+  if (croppedPixels > 96 * 1024 * 1024)
+    throw Error(
+      "The cropped True Pixel sequence is too large to open in the browser.",
+    );
+  const frames = boxes.map((b, i) => {
+    const source = originals[i];
+    if (b.unchanged) return source;
+    const canvas = newCanvas(b.width, b.height),
+      w = b.right - b.left,
+      h = b.bottom - b.top;
+    if (w > 0 && h > 0)
+      canvas
+        .getContext("2d")
+        .drawImage(
+          source,
+          b.left,
+          b.top,
+          w,
+          h,
+          b.left - b.x,
+          b.top - b.y,
+          w,
+          h,
+        );
+    return canvas;
+  });
+  return {
+    name: raw.name,
+    originals,
+    frames,
+    crops,
+    sourceAspect,
+    settings,
+    sourceClip,
+    index,
+    marker,
+    marked,
+    excluded,
+    view,
+    preview: raw.preview === true,
+    completed: prepareCompletedConversion(
+      raw.completed,
+      frames,
+      excluded,
+      settings,
+    ),
+  };
+}
+
+export function mountTruePixel(
+  root,
+  studio,
+  initialClip = null,
+  initialProject = null,
+) {
   if (root._pixel) return root._pixel;
   root.classList.add("tp-root");
   root.innerHTML =
@@ -342,9 +682,10 @@ export function mountTruePixel(root, studio, initialClip = null) {
     output = new Map(),
     shownPalette = null,
     sourceAspect = 1;
-  const cropHistory = [];
+  let cropHistory = [];
   let busy = null,
     ver = 0,
+    sourceRevision = 0,
     outputVersion = -1,
     outputPaletteCurrent = false,
     debounce = 0,
@@ -573,6 +914,26 @@ export function mountTruePixel(root, studio, initialClip = null) {
       });
     });
   }
+  function installConversion(result, chosen) {
+    rememberFrames(result);
+    output = new Map(chosen.map((i, j) => [i, result.frames[j]]));
+    liveFrame = null;
+    outputVersion = ver;
+    outputPaletteCurrent = true;
+    const perFrame =
+      chosen.length > 1 &&
+      !settings.shared &&
+      (settings.palette === "GBA" || settings.palette === "Auto extract");
+    status(
+      chosen.length +
+        " converted " +
+        (chosen.length === 1 ? "frame" : "frames") +
+        " · " +
+        (perFrame
+          ? "per-frame palettes"
+          : result.palettes[0].length + " palette colors"),
+    );
+  }
   function cancelLiveWork() {
     cancelAnimationFrame(liveTick);
     liveTick = 0;
@@ -708,24 +1069,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           },
         );
         if (controller.signal.aborted || ver !== revision) return false;
-        rememberFrames(result);
-        output = new Map(chosen.map((i, j) => [i, result.frames[j]]));
-        liveFrame = null;
-        outputVersion = revision;
-        outputPaletteCurrent = true;
-        const perFrame =
-          chosen.length > 1 &&
-          !settings.shared &&
-          (settings.palette === "GBA" || settings.palette === "Auto extract");
-        status(
-          chosen.length +
-            " converted " +
-            (chosen.length === 1 ? "frame" : "frames") +
-            " · " +
-            (perFrame
-              ? "per-frame palettes"
-              : result.palette.length + " palette colors"),
-        );
+        installConversion(result, chosen);
         paintPreview();
         return true;
       } catch (e) {
@@ -902,12 +1246,6 @@ export function mountTruePixel(root, studio, initialClip = null) {
     queueLive();
     maybeConvert();
   }
-  function clipAspect(list) {
-    // The fixed output canvas encloses the whole clip, independent of its active frame.
-    const width = Math.max(...list.map((f) => f.width));
-    const height = Math.max(...list.map((f) => f.height));
-    return width / height;
-  }
   function replaceCroppedFrames(next, aspect) {
     cancelLiveWork();
     liveFrame = null;
@@ -974,6 +1312,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
     importDialog = null,
   ) {
     if (!fs?.length) return;
+    if (!importDialog) sourceRevision++;
     if (toolDialog?.open && toolDialog !== importDialog) toolDialog.close();
     stopPicking();
     cropHistory.length = 0;
@@ -998,24 +1337,34 @@ export function mountTruePixel(root, studio, initialClip = null) {
     drawStrip();
     dirty();
   }
-  const localImport = {
-    getFPS: () => 30,
-    getProjectState: () => ({ fps: settings.fps, loop: settings.loop }),
-    getSourceClip: () => sourceClip,
-    setSourceClip: (file, options = {}) => {
-      sourceClip = file ? { file, options } : null;
-    },
-    restoreProjectState: (v) => {
-      settings.fps = clamp(Number(v.fps) || 30, 0.1, 120);
-      settings.loop = v.loop ?? settings.loop;
-      fields();
-    },
-    importFrames: (fs, n) => {
-      if (!active) throw new DOMException("Import canceled.", "AbortError");
-      source(fs, n, 30, true, null, toolDialog);
-    },
-    notify: (m) => studio.notify?.(m),
-  };
+  function openLocalImport(files = []) {
+    const revision = ++sourceRevision;
+    const requireCurrentSource = () => {
+      if (!active || sourceRevision !== revision)
+        throw new DOMException("Import canceled.", "AbortError");
+    };
+    const localImport = {
+      getFPS: () => 30,
+      getProjectState: () => ({ fps: settings.fps, loop: settings.loop }),
+      getSourceClip: () => sourceClip,
+      setSourceClip: (file, options = {}) => {
+        requireCurrentSource();
+        sourceClip = file ? { file, options } : null;
+      },
+      restoreProjectState: (v) => {
+        requireCurrentSource();
+        settings.fps = clamp(Number(v.fps) || 30, 0.1, 120);
+        settings.loop = v.loop ?? settings.loop;
+        fields();
+      },
+      importFrames: (fs, n) => {
+        requireCurrentSource();
+        source(fs, n, 30, true, null, toolDialog);
+      },
+      notify: (m) => studio.notify?.(m),
+    };
+    ownDialog(openImportDialog(localImport, files));
+  }
   const importStudio = () => {
     active = true;
     const f = studio.getFrames?.();
@@ -1423,7 +1772,7 @@ export function mountTruePixel(root, studio, initialClip = null) {
           undoCrop();
           break;
         case "import":
-          ownDialog(openImportDialog(localImport));
+          openLocalImport();
           break;
         case "studio":
           importStudio();
@@ -1734,18 +2083,142 @@ export function mountTruePixel(root, studio, initialClip = null) {
   root.addEventListener("drop", (e) => {
     if (e.dataTransfer.files.length) {
       e.preventDefault();
-      ownDialog(openImportDialog(localImport, [...e.dataTransfer.files]));
+      openLocalImport([...e.dataTransfer.files]);
     }
   });
+  function captureCompletedConversion() {
+    if (!ready()) return null;
+    const palettes = [],
+      paletteIds = new Map();
+    const entries = frames.map((_, i) => {
+      const image = output.get(i);
+      if (!image) return null;
+      const { palette, geometry } = resultDetails.get(image);
+      if (!paletteIds.has(palette)) {
+        paletteIds.set(palette, palettes.length);
+        palettes.push(palette.map((rgb) => [...rgb]));
+      }
+      return {
+        image,
+        palette: paletteIds.get(palette),
+        geometry: structuredClone(geometry),
+      };
+    });
+    return { frames: entries, palettes };
+  }
+  function captureProject() {
+    return {
+      name,
+      originals: [...originals],
+      settings: { ...settings },
+      completed: captureCompletedConversion(),
+      sourceClip: sourceClip
+        ? { file: sourceClip.file, options: { ...sourceClip.options } }
+        : null,
+      crops: cropHistory.map(({ rects, keepSize }) => ({
+        rects: rects.map((r) => r && { ...r }),
+        keepSize,
+      })),
+      index,
+      marked: [...marked],
+      excluded: [...excluded],
+      marker,
+      preview: !settings.auto && Boolean(liveMode || liveFrame || output.size),
+      view: {
+        zoom,
+        panX,
+        panY,
+        backdrop: q("[data-background]").value,
+        customBackground: q("[data-custom-background]").value,
+        grid: gridOn,
+        thumbnailSize: q("[data-thumb-size]").valueAsNumber,
+      },
+    };
+  }
+  function restoreProject(prepared) {
+    const reset = prepared === null;
+    if (reset) {
+      prepared = prepareTruePixelProject({
+        name: studio.getName?.() || "Sprite",
+        originals: studio.getFrames?.() || [],
+        crops: [],
+        settings: {
+          fps: clamp(Number(studio.getFPS?.()) || pixelDefaults.fps, 0.1, 120),
+          loop: studio.getProjectState?.().loop ?? true,
+        },
+        sourceClip: studio.getSourceClip?.() || null,
+        index: 0,
+        marked: [],
+        excluded: [],
+        marker: null,
+      });
+    }
+    sourceRevision++;
+    if (root.closest("[hidden]")) active = false;
+    if (toolDialog?.open) toolDialog.close();
+    stopPicking();
+    endPan();
+    scrubPointer = null;
+    busy?.abort();
+    busy = null;
+    cancelLiveWork();
+    liveFrame = null;
+    preparedSourceCache = {};
+    resetOutput();
+    settings = { ...prepared.settings };
+    originals = [...prepared.originals];
+    frames = [...prepared.frames];
+    name = prepared.name;
+    sourceClip = prepared.sourceClip;
+    sourceAspect = prepared.sourceAspect;
+    cropHistory = [...prepared.crops];
+    index = prepared.index;
+    marked = new Set(prepared.marked);
+    excluded = new Set(prepared.excluded);
+    marker = prepared.marker;
+    if (reset && frames.length)
+      setResolution("target", Math.max(settings.width, settings.height));
+    const v = prepared.view;
+    zoom = v.zoom;
+    panX = v.panX;
+    panY = v.panY;
+    gridOn = v.grid;
+    q("[data-background]").value = v.backdrop;
+    for (const stage of all(".tp-stage")) stage.dataset.theme = v.backdrop;
+    q("[data-custom-background]").value = v.customBackground;
+    q("[data-custom-background]").hidden = v.backdrop !== "Custom";
+    root.style.setProperty("--tp-stagecolor", v.customBackground);
+    q("[data-pixelgrid]").checked = gridOn;
+    q(".tp-split").classList.toggle("tp-gridded", gridOn);
+    q("[data-thumb-size]").value = v.thumbnailSize;
+    root.style.setProperty("--tp-thumb", v.thumbnailSize + "px");
+    if (prepared.completed) {
+      clearTimeout(debounce);
+      autoDue = false;
+      liveMode = false;
+      stop();
+      ver++;
+      installConversion(prepared.completed, included());
+    }
+    fields();
+    drawStrip();
+    if (!prepared.completed)
+      dirty({ preview: !settings.auto && prepared.preview });
+  }
   fields();
   updateButtons();
-  if (initialClip) importClip(initialClip);
+  if (initialProject) restoreProject(initialProject);
+  else if (initialClip) importClip(initialClip);
   else importStudio();
   const api = {
+    getName: () => name,
+    captureProject,
+    restoreProject,
     importStudio,
     importClip,
     onHide() {
       active = false;
+      sourceRevision++;
       if (toolDialog?.open) toolDialog.close();
       stopPicking();
       endPan();

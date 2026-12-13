@@ -11,12 +11,17 @@ From this folder, run `node serve.mjs` and open [Sprite Foundry](http://127.0.0.
 1. Create a base image in ChatGPT, then animate it in Google Flow and download the clip. The **Prompts** button in Auto Sprite can prepare a base-image or animation prompt and download a reference frame.
 2. Open **Auto Sprite → Import motion clip** or drop the video onto the workspace. Preview the clip, mark the start and end, and choose a sample rate or frame count.
    After import, use **Crop** in Auto Sprite or **Crop source** in True Pixel and drag a rectangle around the area to keep. Apply it to one frame or the whole clip. Select **Keep frame size** to clear everything outside the rectangle while preserving the sprite's position in the animation.
+   Drag the sprite preview to pan at any zoom. Choose **Recenter** to return to the middle. With the preview focused, the arrow keys pan and **Home** recenters.
 3. Open **Background & processing** to key out a screen color or run foreground extraction on your device. Use the alpha controls and alignment settings to refine the frames. Right-click a timeline frame to reposition, exclude, duplicate or download it.
 4. Use **True Pixel** to set the output resolution and palette. Choose **Game Boy Advance (GBA)** for a 16- or 256-entry palette derived from the artwork, with one entry reserved for transparency. Choose a dithering method and drag **Dither intensity** to preview it on the current frame. You can also import a video or still image directly into True Pixel.
 5. Use **Sprite Analyzer** to select frames, define animation sections and adjust hitboxes. Save a sprite set to retain analyzer work.
 6. Export a transparent PNG sheet, a sheet with atlas data or individual frames. Use **Asset library** to keep named versions across sessions in this browser.
 
 Video decoding uses the browser's supported codecs. Browser storage belongs to the current app address and browser profile. Export the assets you want to keep independently.
+
+## Save or open a project
+
+Choose **Project → Download project** to save a portable `.spritefoundry` file. It includes the current Auto Sprite animation and original video when available, along with your Analyzer sheets, selections and hitboxes. True Pixel keeps its source, crop history, palette and dither settings, and any finished conversion. Open it on another device with **Project → Open project**. The studio restores the tool and frame you were editing. Opening a project replaces the workspace in that tab.
 
 ## Browser tests
 
