@@ -446,6 +446,125 @@ export function borderColor(data, w, h) {
     if (!best || best[3] < tally[3]) best = tally;
   return best && best.slice(0, 3).map((v) => Math.round(v / best[3]));
 }
+const edgeDirections = [
+  [-1, 0],
+  [1, 0],
+  [0, -1],
+  [0, 1],
+  [-1, -1],
+  [-1, 1],
+  [1, -1],
+  [1, 1],
+];
+
+function removeScreenSpill(image, screen, dominant, allowed) {
+  const { data, width: w, height: h } = image;
+  const c1 = (dominant + 1) % 3,
+    c2 = (dominant + 2) % 3;
+  const fixes = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (!data[i + 3]) continue;
+      const primary = data[i + dominant];
+      const other = Math.max(data[i + c1], data[i + c2]);
+      if (
+        primary < other * 0.8 ||
+        primary - Math.min(data[i + c1], data[i + c2]) < 10
+      )
+        continue;
+      const r = data[i],
+        g = data[i + 1],
+        b = data[i + 2];
+      let bestScore = Infinity,
+        bestMix = 0,
+        bestBias = 0;
+      for (const [dx, dy] of edgeDirections) {
+        // Look across the boundary, from transparency towards the foreground.
+        let edgeDistance = 0;
+        for (let n = 1; n <= 2; n++) {
+          const nx = x - dx * n,
+            ny = y - dy * n;
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) break;
+          const p = ny * w + nx;
+          if (!data[p * 4 + 3]) {
+            if (!allowed || allowed[p]) edgeDistance = n;
+            break;
+          }
+        }
+        if (!edgeDistance) continue;
+        for (let n = 1; n <= 3; n++) {
+          const nx = x + dx * n,
+            ny = y + dy * n;
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) break;
+          const j = (ny * w + nx) * 4;
+          if (!data[j + 3]) break;
+          if (data[j + 3] < 224) continue;
+          // A contaminated pixel is a mixture of the screen and a nearby
+          // foreground color. Fit all three channels before removing that mix.
+          const nr = data[j],
+            ng = data[j + 1],
+            nb = data[j + 2];
+          const kr = screen[0] - nr,
+            kg = screen[1] - ng,
+            kb = screen[2] - nb;
+          const dr = r - nr,
+            dg = g - ng,
+            db = b - nb;
+          const meanKey = (kr + kg + kb) / 3;
+          const meanDelta = (dr + dg + db) / 3;
+          const ur = kr - meanKey,
+            ug = kg - meanKey,
+            ub = kb - meanKey;
+          const length = ur * ur + ug * ug + ub * ub;
+          if (!length) continue;
+          const mix = clamp((dr * ur + dg * ug + db * ub) / length, 0, 0.7);
+          // JPEG and video subsample chroma independently of luma. Allow a
+          // small common-channel offset while fitting the chromatic fringe.
+          const bias = clamp(meanDelta - mix * meanKey, -35, 35);
+          const er = dr - kr * mix - bias,
+            eg = dg - kg * mix - bias,
+            eb = db - kb * mix - bias;
+          const score =
+            er * er +
+            eg * eg +
+            eb * eb +
+            0.1 * bias * bias +
+            100 * mix * mix +
+            n +
+            25 * (edgeDistance - 1);
+          if (score < bestScore) {
+            bestScore = score;
+            bestMix = mix;
+            bestBias = bias;
+          }
+        }
+      }
+      if (bestMix < 0.04 || bestScore > 160) continue;
+      const unmix = (value, key) =>
+        clamp(
+          Math.round((value - bestMix * key - bestBias) / (1 - bestMix)),
+          0,
+          255,
+        );
+      fixes.push(
+        i,
+        (unmix(r, screen[0]) << 16) |
+          (unmix(g, screen[1]) << 8) |
+          unmix(b, screen[2]),
+      );
+    }
+  }
+  // Apply after estimating every edge so corrected pixels cannot bias their neighbors.
+  for (let n = 0; n < fixes.length; n += 2) {
+    const i = fixes[n],
+      color = fixes[n + 1];
+    data[i] = color >> 16;
+    data[i + 1] = (color >> 8) & 255;
+    data[i + 2] = color & 255;
+  }
+}
+
 function matte(image, options) {
   const { data, width: w, height: h } = image;
   const mode = options.background || "keep";
@@ -540,6 +659,12 @@ function matte(image, options) {
       }
     }
     if (data[i + 3] <= clip) data[i + 3] = 0;
+  }
+  if (keying && options.despill) {
+    const screen = chroma ? (dominant === 1 ? [0, 255, 0] : [0, 0, 255]) : rgb;
+    const secondary = Math.max(screen[(dominant + 1) % 3], screen[(dominant + 2) % 3]);
+    if (dominant !== 0 && screen[dominant] - secondary > 48)
+      removeScreenSpill(image, screen, dominant, allowed);
   }
   const shrink = clamp(whole(options.erode, 0), 0, 3);
   for (let pass = 0; pass < shrink; pass++) {
