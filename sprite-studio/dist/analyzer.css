@@ -187,6 +187,9 @@
   gap: 2px;
   min-height: 49px;
 }
+.an-main > .an-tabs {
+  flex-wrap: wrap;
+}
 .an-history-tools {
   display: inline-flex;
   align-items: center;
