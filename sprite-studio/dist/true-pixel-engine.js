@@ -365,18 +365,19 @@ function adjustTone(im, s) {
   }
   return im;
 }
-const gbaChannel = Uint8Array.from({ length: 256 }, (_, value) =>
+const rgb555Channel = Uint8Array.from({ length: 256 }, (_, value) =>
   Math.round((Math.round((value * 31) / 255) * 255) / 31),
 );
 const colorKey = (r, g, b) => (r << 16) | (g << 8) | b;
+export function paletteColorLimit(s) {
+  // Entry zero in an SNES or GBA sprite palette is transparent.
+  if (s.palette === "SNES") return 15;
+  if (s.palette === "GBA") return Number(s.gbaEntries) === 256 ? 255 : 15;
+  return presets[s.palette]?.length ?? clamp(Math.round(s.colors), 2, 256);
+}
 function paletteFrom(images, s) {
-  const gba = s.palette === "GBA";
-  // GBA sprite palettes reserve their first entry for transparency.
-  const limit = gba
-    ? Number(s.gbaEntries) === 256
-      ? 255
-      : 15
-    : clamp(Math.round(s.colors), 2, 256);
+  const rgb555 = s.palette === "SNES" || s.palette === "GBA";
+  const limit = paletteColorLimit(s);
   const exact = new Map();
   let visible = 0;
   for (const { data } of images) {
@@ -384,9 +385,9 @@ function paletteFrom(images, s) {
       if (!data[i + 3]) continue;
       visible++;
       if (exact.size > limit) continue;
-      const r = gba ? gbaChannel[data[i]] : data[i],
-        g = gba ? gbaChannel[data[i + 1]] : data[i + 1],
-        b = gba ? gbaChannel[data[i + 2]] : data[i + 2];
+      const r = rgb555 ? rgb555Channel[data[i]] : data[i],
+        g = rgb555 ? rgb555Channel[data[i + 1]] : data[i + 1],
+        b = rgb555 ? rgb555Channel[data[i + 2]] : data[i + 2];
       const key = colorKey(r, g, b);
       if (!exact.has(key)) exact.set(key, [r, g, b]);
     }
@@ -421,10 +422,10 @@ function paletteFrom(images, s) {
   const reduced = quantize(sample, limit, {
     format: "rgb565",
   }).map((c) => c.slice(0, 3));
-  if (!gba) return reduced;
+  if (!rgb555) return reduced;
   exact.clear();
   for (const c of reduced) {
-    const rgb = c.map((byte) => gbaChannel[byte]);
+    const rgb = c.map((byte) => rgb555Channel[byte]);
     exact.set(colorKey(...rgb), rgb);
   }
   return [...exact.values()];
@@ -631,7 +632,7 @@ export async function convertPixels(frames, settings = {}, options = {}) {
     const im = adjustTone(enhance(pixels(out), s), s);
     // Pixels omitted from the exported sprite must not consume a palette slot
     // or carry a diffusion error into visible artwork.
-    if (s.hardAlpha)
+    if (s.hardAlpha || s.palette === "SNES")
       for (let a = 3; a < im.data.length; a += 4)
         im.data[a] = im.data[a] && im.data[a] >= s.alphaCutoff ? 255 : 0;
     images.push(im);

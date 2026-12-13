@@ -1,7 +1,12 @@
 import { icon } from "./icons.js";
 import { newCanvas, exportFrames, downloadBlob, safeName } from "./pipeline.js";
 import { openImportDialog, openExportDialog } from "./processing-ui.js";
-import { presets, pixelDefaults, convertPixels } from "./true-pixel-engine.js";
+import {
+  presets,
+  pixelDefaults,
+  paletteColorLimit,
+  convertPixels,
+} from "./true-pixel-engine.js";
 import { cropFrame, openFrameCrop } from "./frame-crop.js";
 import { clamp, escapeHtml as escape } from "./shared/dom.js";
 const maxPixelSide = 512;
@@ -166,8 +171,10 @@ function settingsPanel() {
       sel("palette", "Palette", [
         "Auto extract",
         ["GBA", "Game Boy Advance (GBA)"],
+        ["SNES", "Super Nintendo (SNES)"],
         ...Object.keys(presets),
       ]) +
+        '<span class="tp-scale-dim" data-snes-info hidden>Up to 15 colors from your artwork, plus transparency. Adjust Alpha cutoff to refine the edges.</span>' +
         sel("gbaEntries", "GBA palette entries", [
           [16, "16 · 15 colors + transparency"],
           [256, "256 · 255 colors + transparency"],
@@ -297,12 +304,7 @@ function prepareCompletedConversion(saved, sources, excluded, settings) {
       saved.palettes.length <= includedCount,
     "completed conversion",
   );
-  const limit =
-    settings.palette === "GBA"
-      ? settings.gbaEntries - 1
-      : settings.palette === "Auto extract"
-        ? settings.colors
-        : presets[settings.palette].length;
+  const limit = paletteColorLimit(settings);
   const palettes = saved.palettes.map((colors) => {
     projectCheck(
       Array.isArray(colors) &&
@@ -843,14 +845,18 @@ export function mountTruePixel(
     });
     const automatic = settings.palette === "Auto extract";
     const gba = settings.palette === "GBA";
+    const snes = settings.palette === "SNES";
+    q("[data-snes-info]").hidden = !snes;
+    q('[data-setting="hardAlpha"]').checked = snes || settings.hardAlpha;
     q('[data-setting="gbaEntries"]').closest("label").hidden = !gba;
     q('[data-setting="colors"]').closest("label").hidden = !automatic;
     for (const [k, disabled] of Object.entries({
-      alphaCutoff: !settings.hardAlpha,
+      hardAlpha: snes,
+      alphaCutoff: !snes && !settings.hardAlpha,
       intensity: settings.dither === "none",
       gbaEntries: !gba,
       colors: !automatic,
-      shared: !automatic && !gba,
+      shared: Boolean(presets[settings.palette]),
       edgeStrength: !settings.edge,
       outlineColor: !settings.outline,
       outlineOpacity: !settings.outline,
@@ -912,7 +918,7 @@ export function mountTruePixel(
     const perFrame =
       chosen.length > 1 &&
       !settings.shared &&
-      (settings.palette === "GBA" || settings.palette === "Auto extract");
+      !presets[settings.palette];
     status(
       chosen.length +
         " converted " +

@@ -121,6 +121,41 @@ async function pixelSignature(page, png) {
   }, png?.toString("base64"));
 }
 
+test("SNES sprites keep their selected bank, cutoff and exported sheet after reopening", () =>
+  withStudio(async (page) => {
+    await page.click("#pixel-link");
+    const pixel = page.locator("#true-pixel-page");
+    const setting = (name) => pixel.locator('[data-setting="' + name + '"]');
+    await setting("hardAlpha").evaluate((el) => {
+      el.closest("details").open = true;
+    });
+    await setting("hardAlpha").uncheck();
+    await setting("palette").selectOption({ label: "Super Nintendo (SNES)" });
+    assert(await setting("hardAlpha").isChecked());
+    assert(await setting("hardAlpha").isDisabled());
+    assert(await setting("alphaCutoff").isEnabled());
+    assert(await setting("gbaEntries").isHidden());
+    assert(await setting("colors").isHidden());
+    await setting("alphaCutoff").fill("72");
+    await setting("shared").uncheck();
+    await setting("dither").selectOption("ordered");
+    const expected = await sheet(page);
+    const file = await saveProject(page);
+    await setting("palette").selectOption("Sweetie-16");
+    assert.equal(await setting("hardAlpha").isChecked(), false);
+    await openProject(page, file);
+    assert.equal(await setting("palette").inputValue(), "SNES");
+    assert.equal(await setting("alphaCutoff").inputValue(), "72");
+    assert.equal(await setting("shared").isChecked(), false);
+    assert.equal(await setting("dither").inputValue(), "ordered");
+    const banks = await pixel.evaluate(
+      (el) => el._pixel.captureProject().completed.palettes,
+    );
+    assert(banks.length > 1);
+    assert(banks.every((bank) => bank.length > 0 && bank.length <= 15));
+    assert.deepEqual(await sheet(page), expected);
+  }));
+
 test("one project restores all three workspaces in a fresh browser profile", () =>
   withStudio(async (page) => {
     await page.locator("#fps").fill("6.25");

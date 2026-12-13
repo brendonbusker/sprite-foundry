@@ -148,14 +148,22 @@ await check(
 );
 
 await check(
-  "GBA reserves a transparent entry and uses 5-bit channels",
+  "GBA and SNES sprite palettes reserve transparency and use 5-bit channels",
   async () => {
     const channel = (n) => Math.round((n * 255) / 31);
     const grid = new Set(Array.from({ length: 32 }, (_, i) => channel(i)));
-    for (const entries of [16, 256]) {
+    for (const [name, entries] of [
+      ["GBA", 16],
+      ["GBA", 256],
+      ["SNES", 16],
+    ]) {
       const color = (i) => [channel(i % 32), channel(i >> 5), 255, i ? 255 : 0];
       const exact = fixture(entries, 1, color);
-      const options = { palette: "GBA", gbaEntries: entries };
+      // A previous GBA selection must never raise the SNES sprite bank limit.
+      const options = {
+        palette: name,
+        gbaEntries: name === "SNES" ? 256 : entries,
+      };
       const match = await convert([exact], options);
       assert(
         match.palette.length === entries - 1 &&
@@ -180,9 +188,64 @@ await check(
       for (let i = 1; i < data.length / 4; i++)
         assert(
           data[i * 4 + 3] === 255 && swatches.has(rgb(data, i)),
-          "Invalid GBA output pixel",
+          "Invalid " + name + " output pixel",
         );
     }
+  },
+);
+
+await check(
+  "SNES keeps one-bit alpha and respects animation palette scope",
+  async () => {
+    const alpha = [0, 63, 64, 192, 255];
+    const sources = [0, 2].map((axis) =>
+      fixture(35, 4, (i) => {
+        const rgba = [0, 0, 0, alpha[i % alpha.length]];
+        rgba[axis] = Math.round(((i % 35) * 255) / 34);
+        return rgba;
+      }),
+    );
+    const settings = { palette: "SNES", alphaCutoff: 64, hardAlpha: false };
+    for (const shared of [true, false]) {
+      for (const dither of ["none", "ordered", "floyd"]) {
+        const { frames, palettes } = await convert(sources, {
+          ...settings,
+          shared,
+          dither,
+        });
+        assert(
+          (JSON.stringify(palettes[0]) === JSON.stringify(palettes[1])) ===
+            shared,
+          "Unexpected palette scope for " + dither,
+        );
+        frames.forEach((c, n) => {
+          const data = pixels(c),
+            swatches = new Set(palettes[n].map((v) => v.join(",")));
+          assert(
+            swatches.size > 1 && swatches.size <= 15,
+            "Invalid SNES bank size",
+          );
+          for (let i = 0; i < data.length / 4; i++) {
+            const visible = alpha[i % alpha.length] >= 64;
+            assert(
+              data[i * 4 + 3] === (visible ? 255 : 0),
+              "Wrong alpha at the cutoff",
+            );
+            if (visible)
+              assert(
+                swatches.has(rgb(data, i)),
+                "Dither produced an out-of-bank color",
+              );
+          }
+        });
+      }
+    }
+    const black = fixture(2, 1, (i) => [0, 0, 0, i ? 255 : 0]);
+    const result = await convert([black], settings);
+    assert(
+      equal(pixels(black), pixels(result.frames[0])),
+      "Opaque black lost its visible slot",
+    );
   },
 );
 
