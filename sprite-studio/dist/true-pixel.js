@@ -1494,31 +1494,26 @@ export function mountTruePixel(root, studio, initialClip = null) {
     if (
       picking &&
       e.button === 0 &&
-      e.target === stageSource &&
-      frames[index]
+      stageSource.parentElement.contains(e.target)
     ) {
-      const r = stageSource.getBoundingClientRect(),
-        x = clamp(
-          Math.floor(((e.clientX - r.left) * stageSource.width) / r.width),
-          0,
-          stageSource.width - 1,
-        ),
-        y = clamp(
-          Math.floor(((e.clientY - r.top) * stageSource.height) / r.height),
-          0,
-          stageSource.height - 1,
-        );
-      settings.key = colorString(
-        Array.from(
-          stageSource
-            .getContext("2d")
-            .getImageData(x, y, 1, 1)
-            .data.slice(0, 3),
-        ),
-      );
-      settings.background = "color";
+      e.preventDefault();
       picking = false;
       root.classList.remove("tp-picking");
+      const r = stageSource.getBoundingClientRect(),
+        x = Math.floor(((e.clientX - r.left) * stageSource.width) / r.width),
+        y = Math.floor(((e.clientY - r.top) * stageSource.height) / r.height);
+      const inside =
+        x >= 0 && x < stageSource.width && y >= 0 && y < stageSource.height;
+      const sample =
+        inside && stageSource.getContext("2d").getImageData(x, y, 1, 1).data;
+      if (!sample || sample[3] === 0) {
+        note(
+          "Pick a visible source color. For an already transparent background, choose Preserve source alpha.",
+        );
+        return;
+      }
+      settings.key = colorString(Array.from(sample.subarray(0, 3)));
+      settings.background = "color";
       fields();
       dirty();
       return;

@@ -422,7 +422,7 @@
     repeating-linear-gradient(90deg, transparent 0 11px, #544d7427 11px 12px),
     repeating-linear-gradient(0deg, transparent 0 11px, #544d7427 11px 12px);
 }
-.tp-picking [data-cell="source"] canvas {
+.tp-picking [data-cell="source"] .tp-stage {
   cursor: crosshair;
 }
 .tp-playbar {
