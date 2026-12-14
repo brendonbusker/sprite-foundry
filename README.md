@@ -10,6 +10,8 @@ Run `node sprite-studio/serve.mjs` from the repository root, then open [the loca
 
 ## Use Sprite Foundry from Codex
 
+Use `$sprite-prompt-director` with a reference sprite to draft a Google Flow animation prompt or a Nano Banana image-edit prompt. The [Sprite Prompt Director skill](.agents/skills/sprite-prompt-director/SKILL.md) uses the reference as the ceiling for anatomy, costume detail and shading.
+
 The [local MCP server](mcp/README.md) lets Codex turn a clip on your computer into a transparent PNG sheet, a JSON atlas, and an animated GIF using the same conversion and export code as the studio. Codex can inspect individual frames and compare cleanup variants before you choose an asset.
 
 ## Deploy to GitHub Pages

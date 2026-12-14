@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sprite Prompt Director"
+  short_description: "Detailed pixel-art animation and sprite prompts"
+  default_prompt: "Use $sprite-prompt-director to write a copy-ready Google Flow prompt for a five-second overworld run using the attached base sprite."
